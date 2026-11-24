@@ -188,25 +188,16 @@ export class ReleaseDeploymentBridge implements ReleaseExecutionProvider {
       containerPort: req.containerPort!,
     };
 
-    // Phase 183b: shared mode routes intent persistence to Postgres via
-    // the async siblings; SQLite mode uses the sync methods unchanged.
-    const useAsync = intents.hasAsyncBackend();
+    // REC-01: persistence mode is resolved by the intent service.
+    // Shared mode uses PostgreSQL exclusively; standalone uses SQLite.
     const io = {
-      getOrCreate: useAsync
-        ? (i: ReleaseIntentInput) => intents.getOrCreateAsync(i)
-        : (i: ReleaseIntentInput) => intents.getOrCreate(i),
-      acquireLease: useAsync
-        ? (k: string, w: string) => intents.acquireLeaseAsync(k, w)
-        : async (k: string, w: string) => intents.acquireLease(k, w),
-      releaseLease: useAsync
-        ? (k: string, w: string) => intents.releaseLeaseAsync(k, w)
-        : async (k: string, w: string) => intents.releaseLease(k, w),
-      transition: useAsync
-        ? (k: string, s: string, p: any) => intents.transitionAsync(k, s as any, p)
-        : async (k: string, s: string, p: any) => intents.transition(k, s as any, p),
-      hasActiveIntentForEnvironment: useAsync
-        ? (e: string, k: string) => intents.hasActiveIntentForEnvironmentAsync(e, k)
-        : async (e: string, k: string) => intents.hasActiveIntentForEnvironment(e, k),
+      getOrCreate: (i: ReleaseIntentInput) => intents.getOrCreateAuthoritative(i),
+      acquireLease: (k: string, w: string) => intents.acquireLeaseAuthoritative(k, w),
+      releaseLease: (k: string, w: string) => intents.releaseLeaseAuthoritative(k, w),
+      transition: (k: string, s: string, p: any) =>
+        intents.transitionAuthoritative(k, s as any, p),
+      hasActiveIntentForEnvironment: (e: string, k: string) =>
+        intents.hasActiveIntentForEnvironmentAuthoritative(e, k),
     };
 
     const { intent, created } = await io.getOrCreate(input);

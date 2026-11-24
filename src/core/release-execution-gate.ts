@@ -103,7 +103,7 @@ export class ReleaseExecutionGate {
     let intentKey: string;
     let intentCreated: boolean;
     try {
-      const got = await this.deps.intents.getOrCreateAsync(input.intentInput);
+      const got = await this.deps.intents.getOrCreateAuthoritative(input.intentInput);
       intentKey = got.intent.intentKey;
       intentCreated = got.created;
     } catch (e) {
@@ -127,7 +127,7 @@ export class ReleaseExecutionGate {
     // signal, and the Phase 174 fencing below ensures only one caller can win
     // the DEPLOYING transition.
     const EXECUTABLE = new Set(["PENDING", "AUTHORIZED", "DEPLOYMENT_INTENT_CREATED"]);
-    const current = await this.deps.intents.getAsync(intentKey);
+    const current = await this.deps.intents.getAuthoritative(intentKey);
     if (current && !EXECUTABLE.has(current.status)) {
       return {
         status: "BLOCKED",
@@ -143,7 +143,7 @@ export class ReleaseExecutionGate {
     }
 
     // Step 3: distributed lease (concurrency protection for this boundary).
-    const lease = await this.deps.intents.acquireLeaseAsync(
+    const lease = await this.deps.intents.acquireLeaseAuthoritative(
       intentKey,
       this.deps.workerId,
       this.deps.leaseTtlMs,
@@ -165,7 +165,7 @@ export class ReleaseExecutionGate {
     // Step 3b: fenced transition PENDING/AUTHORIZED/DEPLOYMENT_INTENT_CREATED
     // -> DEPLOYING. Exactly one caller can win this CAS; losers return BLOCKED
     // with no side effects. This is the concurrency guarantee (prompt §21).
-    const trans = await this.deps.intents.transitionIfOwnedAsync(
+    const trans = await this.deps.intents.transitionIfOwnedAuthoritative(
       intentKey,
       "DEPLOYING",
       this.deps.workerId,
@@ -173,7 +173,7 @@ export class ReleaseExecutionGate {
       ["PENDING", "AUTHORIZED", "DEPLOYMENT_INTENT_CREATED"],
     );
     if (!trans.updated) {
-      try { await this.deps.intents.releaseLeaseAsync(intentKey, this.deps.workerId); } catch { /* ignore */ }
+      try { await this.deps.intents.releaseLeaseAuthoritative(intentKey, this.deps.workerId); } catch { /* ignore */ }
       return {
         status: "BLOCKED",
         safetyVerdict: decision.status,
@@ -216,7 +216,7 @@ export class ReleaseExecutionGate {
         : status === "NOT_EXECUTED" ? "RECOVERY_REQUIRED"
         : "FAILED";
       try {
-        await this.deps.intents.transitionIfOwnedAsync(
+        await this.deps.intents.transitionIfOwnedAuthoritative(
           intentKey, terminal, this.deps.workerId, {}, ["DEPLOYING"],
         );
       } catch { /* recovery supervisor handles partial completion */ }
@@ -233,7 +233,7 @@ export class ReleaseExecutionGate {
         deploymentResult: result,
       };
     } finally {
-      try { await this.deps.intents.releaseLeaseAsync(intentKey, this.deps.workerId); } catch { /* ignore */ }
+      try { await this.deps.intents.releaseLeaseAuthoritative(intentKey, this.deps.workerId); } catch { /* ignore */ }
     }
   }
 }

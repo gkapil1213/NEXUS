@@ -189,6 +189,30 @@ export class RecoveryOperationsService {
       .map((i) => this.project(i, now));
   }
 
+  /**
+   * REC-01: Persistence-mode-aware read for API and operational callers.
+   * Shared mode reads PostgreSQL; standalone mode reads SQLite.
+   */
+  async snapshotAuthoritative(
+    intentKey: string,
+    now: number = Date.now(),
+  ): Promise<RecoverySnapshot | null> {
+    const intent = await this.deps.intents.getAuthoritative(intentKey);
+    if (!intent) return null;
+    return this.project(intent, now);
+  }
+
+  async listSnapshotsAuthoritative(
+    filter?: { projectId?: string; environment?: string },
+    now: number = Date.now(),
+  ): Promise<RecoverySnapshot[]> {
+    const intents = await this.deps.intents.listRecoverableAuthoritative();
+
+    return intents
+      .filter((i) => !filter?.projectId || i.projectId === filter.projectId)
+      .filter((i) => !filter?.environment || i.environment === filter.environment)
+      .map((i) => this.project(i, now));
+  }
   // --- Pure projections ---
 
   classify(intent: ReleaseDeploymentIntent, now: number = Date.now()): RecoveryHealthClass {
@@ -343,9 +367,58 @@ export class RecoveryOperationsService {
     return m;
   }
 
+  /**
+   * REC-01: Authoritative async metrics read.
+   * All four source collections use the configured persistence backend.
+   */
+  async metricsAuthoritative(now: number = Date.now()): Promise<RecoveryMetrics> {
+    const recoverableIntents =
+      await this.deps.intents.listRecoverableAuthoritative();
+
+    const recoverable = recoverableIntents.map((intent) => this.project(intent, now));
+
+    const m: RecoveryMetrics = {
+      recoverable_intents: recoverable.length,
+      retry_due: 0,
+      retry_scheduled: 0,
+      leases_active: 0,
+      leases_expired: 0,
+      recovery_exhausted: 0,
+      waiting_reconciliation: 0,
+      stale_recovery: 0,
+      terminal_known_good: 0,
+      terminal_failed: 0,
+      terminal_blocked: 0,
+    };
+
+    for (const snapshot of recoverable) {
+      switch (snapshot.health) {
+        case "RETRY_DUE": m.retry_due++; break;
+        case "RETRY_SCHEDULED": m.retry_scheduled++; break;
+        case "LEASE_HELD": m.leases_active++; break;
+        case "LEASE_EXPIRED": m.leases_expired++; break;
+        case "EXHAUSTED": m.recovery_exhausted++; break;
+        case "WAITING_RECONCILIATION": m.waiting_reconciliation++; break;
+        case "STALE": m.stale_recovery++; break;
+        default: break;
+      }
+    }
+
+    const [knownGood, failed, blocked] = await Promise.all([
+      this.deps.intents.listByStatusAuthoritative("KNOWN_GOOD"),
+      this.deps.intents.listByStatusAuthoritative("FAILED"),
+      this.deps.intents.listByStatusAuthoritative("BLOCKED"),
+    ]);
+
+    m.terminal_known_good = knownGood.length;
+    m.terminal_failed = failed.length;
+    m.terminal_blocked = blocked.length;
+
+    return m;
+  }
   /** Audited read entry point. Read-only; never mutates recovery state. */
   async inspect(input: InspectInput): Promise<InspectResult> {
-    const snap = this.snapshot(input.intentKey);
+    const snap = await this.snapshotAuthoritative(input.intentKey);
     if (!snap) {
       await this.audit("recovery.inspect", input.intentKey, input.actor, "deny", { reason: "intent not found" });
       return { snapshot: null, rejected: true, reason: "intent not found" };

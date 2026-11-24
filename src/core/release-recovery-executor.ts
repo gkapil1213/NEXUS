@@ -96,43 +96,38 @@ export class ReleaseRecoveryExecutor {
   constructor(private readonly deps: ReleaseRecoveryExecutorDeps) {}
 
   // --------------------------------------------------------------------
-  // Phase 250: async-aware intent operations. Shared PostgreSQL mode uses
-  // the async APIs; local/SQLite mode keeps the existing synchronous path.
+  // REC-01: all recovery intent operations use the configured
+  // authoritative persistence backend. Shared mode is PostgreSQL-only;
+  // standalone mode retains SQLite compatibility.
   // --------------------------------------------------------------------
 
   private async listRecoverableIntents(): Promise<ReleaseDeploymentIntent[]> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return this.deps.intents.listRecoverableAsync();
-    }
-    return this.deps.intents.listRecoverable();
+    return this.deps.intents.listRecoverableAuthoritative();
   }
 
   private async listIntentsByStatus(status: any): Promise<ReleaseDeploymentIntent[]> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return this.deps.intents.listByStatusAsync(status);
-    }
-    return this.deps.intents.listByStatus(status);
+    return this.deps.intents.listByStatusAuthoritative(status);
   }
 
-  private async acquireIntentLease(intentKey: string): Promise<{ acquired: boolean; holder: string | null; expiresAt: number | null }> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return this.deps.intents.acquireLeaseAsync(intentKey, this.deps.workerId, this.deps.leaseTtlMs);
-    }
-    return this.deps.intents.acquireLease(intentKey, this.deps.workerId, this.deps.leaseTtlMs);
+  private async acquireIntentLease(
+    intentKey: string,
+  ): Promise<{ acquired: boolean; holder: string | null; expiresAt: number | null }> {
+    return this.deps.intents.acquireLeaseAuthoritative(
+      intentKey,
+      this.deps.workerId,
+      this.deps.leaseTtlMs,
+    );
   }
 
   private async releaseIntentLease(intentKey: string): Promise<boolean> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return this.deps.intents.releaseLeaseAsync(intentKey, this.deps.workerId);
-    }
-    return this.deps.intents.releaseLease(intentKey, this.deps.workerId);
+    return this.deps.intents.releaseLeaseAuthoritative(
+      intentKey,
+      this.deps.workerId,
+    );
   }
 
   private async getIntent(intentKey: string): Promise<ReleaseDeploymentIntent | undefined> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return this.deps.intents.getAsync(intentKey);
-    }
-    return this.deps.intents.get(intentKey);
+    return this.deps.intents.getAuthoritative(intentKey);
   }
 
   private async transitionIntentIfOwned(
@@ -141,12 +136,14 @@ export class ReleaseRecoveryExecutor {
     patch: any = {},
     expectedStatuses?: any[],
   ): Promise<{ updated: boolean; intent: ReleaseDeploymentIntent | undefined }> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return this.deps.intents.transitionIfOwnedAsync(intentKey, status, this.deps.workerId, patch, expectedStatuses);
-    }
-    return this.deps.intents.transitionIfOwned(intentKey, status, this.deps.workerId, patch, expectedStatuses);
+    return this.deps.intents.transitionIfOwnedAuthoritative(
+      intentKey,
+      status,
+      this.deps.workerId,
+      patch,
+      expectedStatuses,
+    );
   }
-
 
   async runOnce(now = Date.now()): Promise<RecoveryRunReport> {
     const { intents, recovery, svc } = this.deps;

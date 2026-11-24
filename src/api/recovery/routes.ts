@@ -66,7 +66,7 @@ export function createRecoveryRouter(deps: RecoveryRouterDeps): Router {
       await authorizeProject(authzCtx(), actor, "execution:read", projectId);
       const filter: { projectId: string; environment?: string } = { projectId };
       if (environment) filter.environment = environment;
-      const snapshots = ops.listSnapshots(filter);
+      const snapshots = await ops.listSnapshotsAuthoritative(filter);
       res.json({ requestId: req.requestId, data: { snapshots } });
     } catch (e) {
       sendError(res, req.requestId, e);
@@ -79,7 +79,7 @@ export function createRecoveryRouter(deps: RecoveryRouterDeps): Router {
       const { ops, intents } = requireOps();
       const actor = req.actor;
       const intentKey = String(req.params.intentKey);
-      const intent = intents.get(intentKey);
+      const intent = await intents.getAuthoritative(intentKey);
       if (!intent) throw Err.notFound("INTENT_NOT_FOUND", "intent not found");
       if (!intent.projectId) throw Err.integrity("PROJECT_MISSING", "intent has no projectId");
       await authorizeProject(authzCtx(), actor, "execution:read", intent.projectId);
@@ -87,7 +87,7 @@ export function createRecoveryRouter(deps: RecoveryRouterDeps): Router {
       if (envQuery && envQuery !== intent.environment) {
         throw Err.validation("ENVIRONMENT_MISMATCH", "environment does not match intent");
       }
-      const snapshot = ops.snapshot(intentKey);
+      const snapshot = await ops.snapshotAuthoritative(intentKey);
       const decision = ops.explainDecision(intent);
       const evidence = ops.inspectEvidence(intent);
       const identity = snapshot ? ops.verifyIdentityChain(snapshot) : null;
@@ -107,7 +107,7 @@ export function createRecoveryRouter(deps: RecoveryRouterDeps): Router {
       const { ops, intents } = requireOps();
       const actor = req.actor;
       const intentKey = String(req.params.intentKey);
-      const intent = intents.get(intentKey);
+      const intent = await intents.getAuthoritative(intentKey);
       if (!intent) throw Err.notFound("INTENT_NOT_FOUND", "intent not found");
       if (!intent.projectId) throw Err.integrity("PROJECT_MISSING", "intent has no projectId");
       await authorizeProject(authzCtx(), actor, "execution:read", intent.projectId);
@@ -124,7 +124,7 @@ export function createRecoveryRouter(deps: RecoveryRouterDeps): Router {
       const { ctrl, intents } = requireOps();
       const actor = req.actor;
       const intentKey = String(req.params.intentKey);
-      const intent = intents.get(intentKey);
+      const intent = await intents.getAuthoritative(intentKey);
       if (!intent) throw Err.notFound("INTENT_NOT_FOUND", "intent not found");
       if (!intent.projectId) throw Err.integrity("PROJECT_MISSING", "intent has no projectId");
       await authorizeProject(authzCtx(), actor, "execution:retry", intent.projectId);
@@ -154,7 +154,7 @@ export function createRecoveryRouter(deps: RecoveryRouterDeps): Router {
       const { ctrl, intents } = requireOps();
       const actor = req.actor;
       const intentKey = String(req.params.intentKey);
-      const intent = intents.get(intentKey);
+      const intent = await intents.getAuthoritative(intentKey);
       if (!intent) throw Err.notFound("INTENT_NOT_FOUND", "intent not found");
       if (!intent.projectId) throw Err.integrity("PROJECT_MISSING", "intent has no projectId");
       await authorizeProject(authzCtx(), actor, "execution:cancel", intent.projectId);
@@ -201,45 +201,100 @@ async function withIdempotency(
     if (!key) {
       throw Err.validation("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key header is required");
     }
+
     const actor = req.actor;
     if (!actor) throw Err.auth("UNAUTHENTICATED", "authentication required");
+
     const principalId = actor.id;
     const method = String(req.method);
     const path = String(req.path);
     const bodyString = JSON.stringify(req.body ?? {});
     const requestHash = createHash("sha256").update(bodyString).digest("hex");
 
-    const existing = await deps.idempotency.lookup(key);
-    if (existing) {
-      if (
-        existing.principalId !== principalId ||
-        existing.method !== method ||
-        existing.path !== path ||
-        existing.requestHash !== requestHash
-      ) {
-        throw Err.conflict(
-          "IDEMPOTENCY_KEY_REUSED",
-          "Idempotency-Key reused with a different request",
-        );
-      }
-      const replayed = JSON.parse(existing.responseBody);
-      res.status(existing.responseStatus).json(replayed);
+    const claimInput = {
+      idempotencyKey: key,
+      principalId,
+      method,
+      path,
+      requestHash,
+      createdAt: Date.now(),
+    };
+
+    const claim = await deps.idempotency.claim(claimInput);
+
+    if (claim.status === "CONFLICT") {
+      throw Err.conflict(
+        "IDEMPOTENCY_KEY_REUSED",
+        "Idempotency-Key reused with a different request",
+      );
+    }
+
+    if (claim.status === "IN_PROGRESS") {
+      throw Err.conflict(
+        "IDEMPOTENCY_IN_PROGRESS",
+        "A request with this Idempotency-Key is already in progress; check the operation state before retrying",
+      );
+    }
+
+    // Phase 308: an expired lease on a prior attempt moved this key into
+    // RECOVERABLE. The original handler may have executed (a crash between
+    // handler() and complete()). We do NOT re-run it. The operator must
+    // inspect the intent state (GET /api/recovery/intents/:intentKey)
+    // and, if warranted, issue a new attempt under a NEW Idempotency-Key.
+    // This is the only way to guarantee no double side effects when the
+    // original operation may have committed before the crash.
+    if (claim.status === "RECOVERABLE") {
+      throw Err.conflict(
+        "IDEMPOTENCY_NEEDS_RECONCILIATION",
+        "A prior request with this Idempotency-Key did not complete and may have applied side effects; inspect the intent state and retry with a new Idempotency-Key if safe",
+      );
+    }
+
+    // Phase 308: an operator-acknowledged RECOVERABLE claim. Still not
+    // re-executable under the same key -- reconciliation is explicit.
+    if (claim.status === "NEEDS_RECONCILIATION") {
+      throw Err.conflict(
+        "IDEMPOTENCY_NEEDS_RECONCILIATION",
+        "This Idempotency-Key is awaiting manual reconciliation; inspect the intent state and retry with a new Idempotency-Key if safe",
+      );
+    }
+
+    if (claim.status === "COMPLETED") {
+      const replayed = JSON.parse(claim.record.responseBody);
+      res.status(claim.record.responseStatus).json(replayed);
       return;
     }
 
+    // Phase 308: only CLAIMED reaches here. TypeScript narrows through
+    // the four negative branches above (CONFLICT, IN_PROGRESS, RECOVERABLE,
+    // NEEDS_RECONCILIATION, COMPLETED) so `claim` is now `{ status: "CLAIMED";
+    // ownerToken: string; generation: number; leaseExpiresAt: number }`.
+    // If narrowing fails in a future TS version, the assertion below is
+    // the fix: `const c = claim as typeof claim & { ownerToken: string; generation: number };`
+    const claimed = claim as Extract<typeof claim, { status: "CLAIMED" }>;
     const { status, body } = await handler();
+
     if (status >= 200 && status < 300) {
-      await deps.idempotency.store({
-        idempotencyKey: key,
-        principalId,
-        method,
-        path,
-        requestHash,
-        responseStatus: status,
-        responseBody: JSON.stringify(body),
-        createdAt: Date.now(),
-      });
+      try {
+        await deps.idempotency.complete(
+          { ...claimInput, ownerToken: claimed.ownerToken, generation: claimed.generation, now: Date.now() },
+          status,
+          JSON.stringify(body),
+        );
+      } catch (completionError) {
+        if (
+          completionError instanceof Error &&
+          completionError.message === "IDEMPOTENCY_CLAIM_COMPLETION_REJECTED"
+        ) {
+          throw Err.conflict(
+            "IDEMPOTENCY_NEEDS_RECONCILIATION",
+            "The operation may have succeeded, but its idempotency record could not be completed. Inspect the operation state before retrying with a new Idempotency-Key.",
+          );
+        }
+        throw completionError;
+      }
     }
+
     res.status(status).json(body);
   } catch (e) {
     sendError(res, req.requestId, e);

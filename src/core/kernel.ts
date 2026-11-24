@@ -286,9 +286,8 @@ export class NexusKernel {
       // a hard dependency in this configuration: failure to connect fails
       // the boot closed. ExecutionStore remains local SQLite (Phase 183a
       // boundary; full store port is a later phase).
-      {
-        const pm = resolvePersistenceMode();
-        if (pm.mode === "shared") {
+      const persistenceMode = resolvePersistenceMode();
+      if (persistenceMode.mode === "shared") {
           const cfg = resolveBackendConfig();
           if (!cfg.valid || !cfg.sharedUrl) {
             this.step("persistence", "fail", cfg.reason);
@@ -305,7 +304,6 @@ export class NexusKernel {
             this.step("persistence", "fail", "shared backend unreachable: " + msg);
             throw Err.startup("SHARED_PERSISTENCE_UNREACHABLE", msg);
           }
-        }
       }
 
       // 2. persistence
@@ -787,7 +785,10 @@ const memberships = new ProjectMembershipStore(rawDb);
       // when the sqlite engine is unavailable, the bridge falls back to the
       // legacy Phase 102 path (no durable intent, no crash recovery).
       const releaseIntents = this.executionStore
-        ? new ReleaseDeploymentIntentService(this.executionStore)
+        ? new ReleaseDeploymentIntentService(
+            this.executionStore,
+            persistenceMode.mode,
+          )
         : undefined;
 
       // Phase 167: read-only audit/provenance service. Optional - only

@@ -713,6 +713,11 @@ export class ExecutionStore {
     return this.asyncDb !== undefined;
   }
 
+  /** REC-01: true only when the async backend is PostgreSQL. */
+  hasPostgresAsyncBackend(): boolean {
+    return this.asyncDb?.kind === "postgres";
+  }
+
   private requireAsyncDb(): AsyncNexusEngine {
     if (!this.asyncDb) {
       throw new Error(
@@ -3681,6 +3686,8 @@ export class ExecutionStore {
       startedAt?: number | null; completedAt?: number | null; reconciledAt?: number | null;
       recoveryAttempts?: number | null; nextRetryAt?: number | null; lastFailureClass?: string | null;
       reconciliationEvidence?: string | null;
+      lastRecoveryDecision?: string | null;
+      lastRecoveryDecisionAt?: number | null;
     } = {},
   ): Promise<ReleaseDeploymentIntent | undefined> {
     const engine = this.requireAsyncDb();
@@ -3701,6 +3708,8 @@ export class ExecutionStore {
         next_retry_at = COALESCE(?, next_retry_at),
         last_failure_class = COALESCE(?, last_failure_class),
         reconciliation_evidence = COALESCE(?, reconciliation_evidence),
+        last_recovery_decision = COALESCE(?, last_recovery_decision),
+        last_recovery_decision_at = COALESCE(?, last_recovery_decision_at),
         updated_at = ?
       WHERE intent_key = ?
     `).run(
@@ -3718,6 +3727,8 @@ export class ExecutionStore {
       patch.nextRetryAt ?? null,
       patch.lastFailureClass ?? null,
       patch.reconciliationEvidence ?? null,
+      patch.lastRecoveryDecision ?? null,
+      patch.lastRecoveryDecisionAt ?? null,
       now,
       intentKey,
     );
@@ -3734,6 +3745,8 @@ export class ExecutionStore {
       startedAt?: number | null; completedAt?: number | null; reconciledAt?: number | null;
       recoveryAttempts?: number | null; nextRetryAt?: number | null; lastFailureClass?: string | null;
       reconciliationEvidence?: string | null;
+      lastRecoveryDecision?: string | null;
+      lastRecoveryDecisionAt?: number | null;
     } = {},
     expectedStatuses?: ReleaseIntentStatus[],
   ): Promise<{ updated: boolean; intent: ReleaseDeploymentIntent | undefined }> {
@@ -3755,6 +3768,8 @@ export class ExecutionStore {
         next_retry_at = COALESCE(?, next_retry_at),
         last_failure_class = COALESCE(?, last_failure_class),
         reconciliation_evidence = COALESCE(?, reconciliation_evidence),
+        last_recovery_decision = COALESCE(?, last_recovery_decision),
+        last_recovery_decision_at = COALESCE(?, last_recovery_decision_at),
         updated_at = ?
       WHERE intent_key = ?
         AND leased_by = ?
@@ -3777,6 +3792,8 @@ export class ExecutionStore {
       patch.nextRetryAt ?? null,
       patch.lastFailureClass ?? null,
       patch.reconciliationEvidence ?? null,
+      patch.lastRecoveryDecision ?? null,
+      patch.lastRecoveryDecisionAt ?? null,
       now,
       intentKey,
       workerId,
@@ -4874,7 +4891,10 @@ export class ExecutionStore {
                 /duplicate key/i.test(err?.message ?? "");
             if (isUnique) {
                 const existing = await this.getRemoteDispatchByJobIdempotencyKeyAsync(record.idempotencyKey);
-                if (existing) return { record: existing, created: false };
+                if (existing) {
+                    this.assertRemoteDispatchIdentity(existing, record);
+                    return { record: existing, created: false };
+                }
             }
             throw err;
         }
@@ -4921,6 +4941,44 @@ export class ExecutionStore {
         );
     }
 
+    private assertRemoteDispatchIdentity(
+        existing: RemoteDispatchRecord,
+        incoming: RemoteDispatchRecord
+    ): void {
+        const normalize = (value: unknown): unknown => {
+            if (Array.isArray(value)) {
+                return value.map(normalize);
+            }
+
+            if (value !== null && typeof value === "object") {
+                const source = value as Record<string, unknown>;
+                const result: Record<string, unknown> = {};
+
+                for (const key of Object.keys(source).sort()) {
+                    if (source[key] !== undefined) {
+                        result[key] = normalize(source[key]);
+                    }
+                }
+
+                return result;
+            }
+
+            return value;
+        };
+
+        const sameIdentity =
+            existing.jobId === incoming.jobId &&
+            existing.attemptId === incoming.attemptId &&
+            existing.workerId === incoming.workerId &&
+            existing.leaseId === incoming.leaseId &&
+            JSON.stringify(normalize(existing.request ?? null)) ===
+                JSON.stringify(normalize(incoming.request ?? null));
+
+        if (!sameIdentity) {
+            throw new Error("REMOTE_DISPATCH_IDEMPOTENCY_CONFLICT");
+        }
+    }
+
     createRemoteDispatchIfAbsent(record: RemoteDispatchRecord): { record: RemoteDispatchRecord; created: boolean } {
         try {
             this.addRemoteDispatch(record);
@@ -4933,6 +4991,7 @@ export class ExecutionStore {
                 const existing = this.getRemoteDispatchByJobIdempotencyKey(record.idempotencyKey);
 
                 if (existing) {
+                    this.assertRemoteDispatchIdentity(existing, record);
                     return { record: existing, created: false };
                 }
             }
@@ -4945,7 +5004,10 @@ export class ExecutionStore {
         // SELECT-first, INSERT-with-race-catch. Tolerant of missing UNIQUE index,
         // also correct when a UNIQUE index on idempotency_key exists.
         const existing = this.getRemoteDispatchByJobIdempotencyKey(record.idempotencyKey);
-        if (existing) return { record: existing, created: false };
+        if (existing) {
+            this.assertRemoteDispatchIdentity(existing, record);
+            return { record: existing, created: false };
+        }
         try {
             this.addRemoteDispatch(record);
             return { record, created: true };
@@ -4955,7 +5017,10 @@ export class ExecutionStore {
                 /UNIQUE constraint failed/i.test(err?.message ?? "")
             ) {
                 const race = this.getRemoteDispatchByJobIdempotencyKey(record.idempotencyKey);
-                if (race) return { record: race, created: false };
+                if (race) {
+                    this.assertRemoteDispatchIdentity(race, record);
+                    return { record: race, created: false };
+                }
             }
             throw err;
         }

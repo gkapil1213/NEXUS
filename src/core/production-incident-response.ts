@@ -292,7 +292,7 @@ export async function requestDriftRecoveryIntent(input: {
   };
 
   try {
-    const { intent, created } = await input.intentService.getOrCreate(intentInput);
+    const { intent, created } = await input.intentService.getOrCreateAuthoritative(intentInput);
     return {
       status: created ? "CREATED" : "RECONCILED",
       intentKey: intent.intentKey,

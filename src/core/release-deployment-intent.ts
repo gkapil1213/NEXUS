@@ -4,6 +4,7 @@
 // durability across process restarts.
 
 import { Err } from "./errors";
+import type { PersistenceMode } from "./persistence-mode";
 import type { ExecutionStore, ReleaseDeploymentIntent, ReleaseIntentStatus } from "./execution-store";
 
 export interface ReleaseIntentInput {
@@ -36,7 +37,10 @@ export interface AcquireResult {
 export const DEFAULT_LEASE_MS = 120_000;
 
 export class ReleaseDeploymentIntentService {
-  constructor(private readonly store: ExecutionStore) {}
+  constructor(
+    private readonly store: ExecutionStore,
+    readonly persistenceMode: PersistenceMode = "sqlite",
+  ) {}
 
   /** Deterministic key binding every immutable input. Same logical deploy = same key. */
   computeKey(input: ReleaseIntentInput): string {
@@ -183,6 +187,171 @@ export class ReleaseDeploymentIntentService {
 
   hasAsyncBackend(): boolean {
     return this.store.hasAsyncBackend();
+  }
+
+  /**
+   * REC-01: Shared mode must use PostgreSQL exclusively.
+   * Never infer standalone mode from backend availability.
+   */
+  private requireSharedBackend(): void {
+    if (this.persistenceMode === "shared" && !this.store.hasPostgresAsyncBackend()) {
+      throw new Error(
+        "REC-01: shared persistence requires the PostgreSQL async intent backend; SQLite fallback is forbidden",
+      );
+    }
+  }
+
+  /** REC-01: authoritative idempotent intent creation. */
+  async getOrCreateAuthoritative(
+    input: ReleaseIntentInput,
+  ): Promise<{ intent: ReleaseDeploymentIntent; created: boolean }> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.getOrCreateAsync(input);
+    }
+    return this.getOrCreate(input);
+  }
+
+  /** REC-01: authoritative intent read. */
+  async getAuthoritative(
+    intentKey: string,
+  ): Promise<ReleaseDeploymentIntent | undefined> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.getAsync(intentKey);
+    }
+    return this.get(intentKey);
+  }
+
+  /** REC-01: authoritative cancellation request. */
+  async requestCancellationAuthoritative(intentKey: string): Promise<boolean> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.requestCancellationAsync(intentKey);
+    }
+    return this.requestCancellation(intentKey);
+  }
+
+  /** REC-01: authoritative cancellation acknowledgement. */
+  async acknowledgeCancellationAuthoritative(intentKey: string): Promise<boolean> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.acknowledgeCancellationAsync(intentKey);
+    }
+    return this.acknowledgeCancellation(intentKey);
+  }
+
+  /** REC-01: authoritative status transition. */
+  async transitionAuthoritative(
+    intentKey: string,
+    status: ReleaseIntentStatus,
+    patch: Parameters<ReleaseDeploymentIntentService["transition"]>[2] = {},
+  ): Promise<ReleaseDeploymentIntent | undefined> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.transitionAsync(intentKey, status, patch);
+    }
+    return this.transition(intentKey, status, patch);
+  }
+
+  /** REC-01: authoritative fenced status transition. */
+  async transitionIfOwnedAuthoritative(
+    intentKey: string,
+    status: ReleaseIntentStatus,
+    workerId: string,
+    patch: Parameters<ReleaseDeploymentIntentService["transitionIfOwned"]>[3] = {},
+    expectedStatuses?: ReleaseIntentStatus[],
+  ): Promise<{ updated: boolean; intent: ReleaseDeploymentIntent | undefined }> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.transitionIfOwnedAsync(
+        intentKey,
+        status,
+        workerId,
+        patch,
+        expectedStatuses,
+      );
+    }
+    return this.transitionIfOwned(
+      intentKey,
+      status,
+      workerId,
+      patch,
+      expectedStatuses,
+    );
+  }
+
+  /** REC-01: authoritative lease acquisition. */
+  async acquireLeaseAuthoritative(
+    intentKey: string,
+    workerId: string,
+    durationMs = DEFAULT_LEASE_MS,
+  ): Promise<AcquireResult> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.acquireLeaseAsync(intentKey, workerId, durationMs);
+    }
+    return this.acquireLease(intentKey, workerId, durationMs);
+  }
+
+  /** REC-01: authoritative lease renewal. */
+  async renewLeaseAuthoritative(
+    intentKey: string,
+    workerId: string,
+    durationMs = DEFAULT_LEASE_MS,
+  ): Promise<boolean> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.renewLeaseAsync(intentKey, workerId, durationMs);
+    }
+    return this.renewLease(intentKey, workerId, durationMs);
+  }
+
+  /** REC-01: authoritative lease release. */
+  async releaseLeaseAuthoritative(
+    intentKey: string,
+    workerId: string,
+  ): Promise<boolean> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.releaseLeaseAsync(intentKey, workerId);
+    }
+    return this.releaseLease(intentKey, workerId);
+  }
+
+  /** REC-01: authoritative recoverable-intent listing. */
+  async listRecoverableAuthoritative(): Promise<ReleaseDeploymentIntent[]> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.listRecoverableAsync();
+    }
+    return this.listRecoverable();
+  }
+
+  /** REC-01: authoritative status listing. */
+  async listByStatusAuthoritative(
+    status: ReleaseIntentStatus,
+  ): Promise<ReleaseDeploymentIntent[]> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.listByStatusAsync(status);
+    }
+    return this.listByStatus(status);
+  }
+
+  /** REC-01: authoritative environment concurrency check. */
+  async hasActiveIntentForEnvironmentAuthoritative(
+    environment: string,
+    excludeIntentKey: string,
+  ): Promise<boolean> {
+    if (this.persistenceMode === "shared") {
+      this.requireSharedBackend();
+      return this.hasActiveIntentForEnvironmentAsync(
+        environment,
+        excludeIntentKey,
+      );
+    }
+    return this.hasActiveIntentForEnvironment(environment, excludeIntentKey);
   }
 
   async getOrCreateAsync(input: ReleaseIntentInput): Promise<{ intent: ReleaseDeploymentIntent; created: boolean }> {

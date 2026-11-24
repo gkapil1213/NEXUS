@@ -210,9 +210,6 @@ export class RecoveryCompletionReconciler {
   }
 
   private async listKnownGood(): Promise<ReleaseDeploymentIntent[]> {
-    if (this.deps.intents.hasAsyncBackend()) {
-      return await this.deps.intents.listByStatusAsync("KNOWN_GOOD" as never);
-    }
-    return this.deps.intents.listByStatus("KNOWN_GOOD" as never);
+    return this.deps.intents.listByStatusAuthoritative("KNOWN_GOOD");
   }
 }

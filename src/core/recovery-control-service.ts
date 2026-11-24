@@ -87,7 +87,7 @@ export class RecoveryControlService {
       };
     };
 
-    const fresh = this.deps.intents.get(input.intentKey);
+    const fresh = await this.deps.intents.getAuthoritative(input.intentKey);
     if (!fresh) return reject("intent not found");
 
     if (input.projectId && fresh.projectId !== input.projectId) {
@@ -118,7 +118,7 @@ export class RecoveryControlService {
       });
     }
 
-    const lease = this.deps.intents.acquireLease(input.intentKey, this.workerId, RECONCILE_LEASE_MS);
+    const lease = await this.deps.intents.acquireLeaseAuthoritative(input.intentKey, this.workerId, RECONCILE_LEASE_MS);
     if (!lease.acquired) {
       return reject("lease held by another worker", {
         holder: lease.holder,
@@ -139,7 +139,7 @@ export class RecoveryControlService {
         patch.recoveryAttempts = 0;
       }
 
-      const result = this.deps.intents.transitionIfOwned(
+      const result = await this.deps.intents.transitionIfOwnedAuthoritative(
         input.intentKey,
         fresh.status,
         this.workerId,
@@ -151,7 +151,7 @@ export class RecoveryControlService {
         return reject("fenced: transition rejected", { holder: this.workerId });
       }
     } finally {
-      this.deps.intents.releaseLease(input.intentKey, this.workerId);
+      await this.deps.intents.releaseLeaseAuthoritative(input.intentKey, this.workerId);
     }
 
     await this.auditAllow("recovery.reconcile.requested", input.intentKey, input.actor, {
@@ -188,7 +188,7 @@ export class RecoveryControlService {
       return { accepted: false, reason, intentKey: input.intentKey, idempotent };
     };
 
-    const fresh = this.deps.intents.get(input.intentKey);
+    const fresh = await this.deps.intents.getAuthoritative(input.intentKey);
     if (!fresh) return reject("intent not found");
 
     if (input.projectId && fresh.projectId !== input.projectId) {
@@ -214,7 +214,7 @@ export class RecoveryControlService {
       };
     }
 
-    const changed = this.deps.intents.requestCancellation(input.intentKey);
+    const changed = await this.deps.intents.requestCancellationAuthoritative(input.intentKey);
     if (!changed) {
       return reject("cancellation not applied", false);
     }

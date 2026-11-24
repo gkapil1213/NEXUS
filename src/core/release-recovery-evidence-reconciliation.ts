@@ -105,7 +105,7 @@ export class ReleaseRecoveryEvidenceReconciler {
 
   private async reconcileInner(intentKey: string): Promise<ReconciliationResult> {
     const now = Date.now();
-    const intent = this.deps.intents.get(intentKey);
+    const intent = await this.deps.intents.getAuthoritative(intentKey);
     if (!intent) {
       return this.record(intentKey, null, "RECOVERY_REQUIRED", "MISSING", "intent not found", now);
     }

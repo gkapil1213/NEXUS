@@ -88,7 +88,7 @@ export class DeploymentActivationService {
       return { status: "BLOCKED", reason: "NO_INTENT_SERVICE", intent: null,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
-    const current = await this.intents.getAsync(intentKey);
+    const current = await this.intents.getAuthoritative(intentKey);
     if (!current) {
       return { status: "BLOCKED", reason: "INTENT_NOT_FOUND", intent: null,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
@@ -98,26 +98,26 @@ export class DeploymentActivationService {
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
 
-    const lease = await this.intents.acquireLeaseAsync(intentKey, workerId);
+    const lease = await this.intents.acquireLeaseAuthoritative(intentKey, workerId);
     if (!lease.acquired) {
       return { status: "BLOCKED", reason: "ACTIVATION_LEASE_HELD:" + (lease.holder ?? "unknown"), intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
 
-    const t1 = await this.intents.transitionIfOwnedAsync(
+    const t1 = await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "ACTIVATION_REQUESTED" as ReleaseIntentStatus, workerId, {}, ["KNOWN_GOOD"],
     );
     if (!t1.updated) {
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
       return { status: "BLOCKED", reason: "TRANSITION_ACTIVATION_REQUESTED_REFUSED", intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
 
-    const t2 = await this.intents.transitionIfOwnedAsync(
+    const t2 = await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "ACTIVATING" as ReleaseIntentStatus, workerId, {}, ["ACTIVATION_REQUESTED"],
     );
     if (!t2.updated) {
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
       return { status: "BLOCKED", reason: "TRANSITION_ACTIVATING_REFUSED", intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
@@ -131,11 +131,11 @@ export class DeploymentActivationService {
       current.environment,
     );
 
-    const t3 = await this.intents.transitionIfOwnedAsync(
+    const t3 = await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "TRAFFIC_CUTOVER" as ReleaseIntentStatus, workerId, {}, ["ACTIVATING"],
     );
     if (!t3.updated) {
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
       return { status: "BLOCKED", reason: "TRANSITION_TRAFFIC_CUTOVER_REFUSED", intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
@@ -188,12 +188,12 @@ export class DeploymentActivationService {
     }
 
     if (!cutoverOk) {
-      await this.intents.transitionIfOwnedAsync(
+      await this.intents.transitionIfOwnedAuthoritative(
         intentKey, "ACTIVATION_FAILED" as ReleaseIntentStatus, workerId,
         { failureReason: cutoverReason ?? NO_TRAFFIC_ROUTER_REASON }, ["TRAFFIC_CUTOVER"],
       );
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
-      const finalIntent = (await this.intents.getAsync(intentKey)) ?? current;
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
+      const finalIntent = (await this.intents.getAuthoritative(intentKey)) ?? current;
       return {
         status: "BLOCKED",
         reason: cutoverReason ?? NO_TRAFFIC_ROUTER_REASON,
@@ -222,7 +222,7 @@ export class DeploymentActivationService {
 
     if (healthVerdict !== "HEALTHY") {
       const reasonText = "POST_CUTOVER_HEALTH_" + healthVerdict + (healthReason ? ":" + healthReason : "");
-      await this.intents.transitionIfOwnedAsync(
+      await this.intents.transitionIfOwnedAuthoritative(
         intentKey, "ACTIVATION_FAILED" as ReleaseIntentStatus, workerId,
         {
           failureReason: reasonText,
@@ -233,8 +233,8 @@ export class DeploymentActivationService {
         },
         ["TRAFFIC_CUTOVER"],
       );
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
-      const finalIntent = (await this.intents.getAsync(intentKey)) ?? current;
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
+      const finalIntent = (await this.intents.getAuthoritative(intentKey)) ?? current;
       return {
         status: "BLOCKED",
         reason: reasonText,
@@ -256,7 +256,7 @@ export class DeploymentActivationService {
       timestamp: Date.now(),
     });
 
-    const t4 = await this.intents.transitionIfOwnedAsync(
+    const t4 = await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "POST_ACTIVATION_HEALTH_CHECK" as ReleaseIntentStatus, workerId,
       {
         provider: this.router.kind,
@@ -268,8 +268,8 @@ export class DeploymentActivationService {
       ["TRAFFIC_CUTOVER"],
     );
     if (!t4.updated) {
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
-      const finalIntent = (await this.intents.getAsync(intentKey)) ?? current;
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
+      const finalIntent = (await this.intents.getAuthoritative(intentKey)) ?? current;
       return { status: "FAILED", reason: "POST_CUTOVER_TRANSITION_REFUSED", intent: finalIntent,
                previousTarget: capturedPreviousTarget,
                cutover: { attempted: true, ok: true, reason: null, activeTarget: cutoverTarget } };
@@ -287,7 +287,7 @@ export class DeploymentActivationService {
       timestamp: Date.now(),
     });
 
-    await this.intents.transitionIfOwnedAsync(
+    await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "ACTIVE" as ReleaseIntentStatus, workerId,
       {
         provider: this.router.kind,
@@ -298,9 +298,9 @@ export class DeploymentActivationService {
       },
       ["POST_ACTIVATION_HEALTH_CHECK"],
     );
-    await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+    await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
 
-    const finalIntent = (await this.intents.getAsync(intentKey)) ?? current;
+    const finalIntent = (await this.intents.getAuthoritative(intentKey)) ?? current;
     return {
       status: "ACTIVATED",
       reason: null,
@@ -314,7 +314,7 @@ export class DeploymentActivationService {
       return { status: "BLOCKED", reason: "NO_INTENT_SERVICE", intent: null,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
-    const current = await this.intents.getAsync(intentKey);
+    const current = await this.intents.getAuthoritative(intentKey);
     if (!current) {
       return { status: "BLOCKED", reason: "INTENT_NOT_FOUND", intent: null,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
@@ -324,26 +324,26 @@ export class DeploymentActivationService {
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
 
-    const lease = await this.intents.acquireLeaseAsync(intentKey, workerId);
+    const lease = await this.intents.acquireLeaseAuthoritative(intentKey, workerId);
     if (!lease.acquired) {
       return { status: "BLOCKED", reason: "ROLLBACK_LEASE_HELD:" + (lease.holder ?? "unknown"), intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
 
-    const t1 = await this.intents.transitionIfOwnedAsync(
+    const t1 = await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "ROLLBACK_REQUESTED" as ReleaseIntentStatus, workerId, {}, [current.status],
     );
     if (!t1.updated) {
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
       return { status: "BLOCKED", reason: "TRANSITION_ROLLBACK_REQUESTED_REFUSED", intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
 
-    const t2 = await this.intents.transitionIfOwnedAsync(
+    const t2 = await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "ROLLING_BACK" as ReleaseIntentStatus, workerId, {}, ["ROLLBACK_REQUESTED"],
     );
     if (!t2.updated) {
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
       return { status: "BLOCKED", reason: "TRANSITION_ROLLING_BACK_REFUSED", intent: current,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
     }
@@ -390,12 +390,12 @@ export class DeploymentActivationService {
     }
 
     if (!revertOk) {
-      await this.intents.transitionIfOwnedAsync(
+      await this.intents.transitionIfOwnedAuthoritative(
         intentKey, "ACTIVATION_FAILED" as ReleaseIntentStatus, workerId,
         { failureReason: revertReason ?? NO_TRAFFIC_ROUTER_REASON }, ["ROLLING_BACK"],
       );
-      await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
-      const finalIntent = (await this.intents.getAsync(intentKey)) ?? current;
+      await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
+      const finalIntent = (await this.intents.getAuthoritative(intentKey)) ?? current;
       return {
         status: "BLOCKED",
         reason: revertReason ?? NO_TRAFFIC_ROUTER_REASON,
@@ -404,15 +404,15 @@ export class DeploymentActivationService {
       };
     }
 
-    await this.intents.transitionIfOwnedAsync(
+    await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "TRAFFIC_RESTORED" as ReleaseIntentStatus, workerId, {}, ["ROLLING_BACK"],
     );
-    await this.intents.transitionIfOwnedAsync(
+    await this.intents.transitionIfOwnedAuthoritative(
       intentKey, "FAILED" as ReleaseIntentStatus, workerId, {}, ["TRAFFIC_RESTORED"],
     );
-    await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+    await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
 
-    const finalIntent = (await this.intents.getAsync(intentKey)) ?? current;
+    const finalIntent = (await this.intents.getAuthoritative(intentKey)) ?? current;
     return {
       status: "ACTIVATED",
       reason: null,
@@ -437,7 +437,7 @@ export class DeploymentActivationService {
                intent: null, providerTargetId: null, observedAt, transitionedTo: null };
     }
 
-    const current = await this.intents.getAsync(intentKey);
+    const current = await this.intents.getAuthoritative(intentKey);
     if (!current) {
       return { status: "BLOCKED", verdict: null, reason: "INTENT_NOT_FOUND",
                intent: null, providerTargetId: null, observedAt, transitionedTo: null };
@@ -448,7 +448,7 @@ export class DeploymentActivationService {
                intent: current, providerTargetId: null, observedAt, transitionedTo: null };
     }
 
-    const lease = await this.intents.acquireLeaseAsync(intentKey, workerId);
+    const lease = await this.intents.acquireLeaseAuthoritative(intentKey, workerId);
     if (!lease.acquired) {
       return { status: "BLOCKED", verdict: null,
                reason: "OBSERVATION_LEASE_HELD:" + (lease.holder ?? "unknown"),
@@ -492,7 +492,7 @@ export class DeploymentActivationService {
     const nextStatus: ReleaseIntentStatus =
       verdict === "UNHEALTHY" ? "HEALTH_DEGRADED" : "ACTIVE";
 
-    const t = await this.intents.transitionIfOwnedAsync(
+    const t = await this.intents.transitionIfOwnedAuthoritative(
       intentKey,
       nextStatus,
       workerId,
@@ -506,10 +506,10 @@ export class DeploymentActivationService {
       ["ACTIVE"],
     );
 
-    await this.intents.releaseLeaseAsync(intentKey, workerId).catch(() => undefined);
+    await this.intents.releaseLeaseAuthoritative(intentKey, workerId).catch(() => undefined);
 
     if (!t.updated) {
-      const reloaded = (await this.intents.getAsync(intentKey)) ?? current;
+      const reloaded = (await this.intents.getAuthoritative(intentKey)) ?? current;
       return { status: "BLOCKED", verdict,
                reason: "OBSERVATION_TRANSITION_REFUSED",
                intent: reloaded, providerTargetId, observedAt, transitionedTo: null };
