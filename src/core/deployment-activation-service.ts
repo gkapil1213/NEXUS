@@ -17,6 +17,8 @@ import type { DeploymentHistoryService } from "./deployment-history";
 import type { TrafficRouter, CutoverRequest } from "./traffic-router";
 import { NO_TRAFFIC_ROUTER_REASON } from "./traffic-router";
 import type { RouterHealthVerdict } from "./traffic-router";
+import { DeploymentActivationStore } from "./deployment-activation-store";
+import type { DeploymentActivation } from "./deployment-activation-store";
 
 export interface PreviousTargetBinding {
   deploymentId: string;
@@ -55,11 +57,17 @@ export interface ActiveHealthObservationResult {
   transitionedTo: ReleaseIntentStatus | null;
 }
 
+export interface ActivationRequestResult {
+  status: "REQUESTED" | "EXISTING" | "BLOCKED";
+  reason: string | null;
+  activation: DeploymentActivation | null;
+}
 export class DeploymentActivationService {
   constructor(
     private readonly intents: ReleaseDeploymentIntentService | undefined,
     private readonly router: TrafficRouter,
     private readonly history?: DeploymentHistoryService,
+    private readonly activationStore?: DeploymentActivationStore,
   ) {}
 
   private async capturePreviousTarget(
@@ -83,7 +91,48 @@ export class DeploymentActivationService {
       capturedAt: Date.now(),
     };
   }
+  async requestActivation(input: {
+    intentKey: string;
+    idempotencyKey: string;
+    actor: string;
+    now?: number;
+  }): Promise<ActivationRequestResult> {
+    const store = this.activationStore;
+    if (!store) {
+      return { status: "BLOCKED", reason: "ACTIVATION_STORE_UNAVAILABLE", activation: null };
+    }
+
+    const now = input.now ?? Date.now();
+    try {
+      const result = await store.create({
+        activationId: globalThis.crypto.randomUUID(),
+        eventId: globalThis.crypto.randomUUID(),
+        intentKey: input.intentKey,
+        idempotencyKey: input.idempotencyKey,
+        actor: input.actor,
+        now,
+      });
+      return {
+        status: result.created ? "REQUESTED" : "EXISTING",
+        reason: null,
+        activation: result.activation,
+      };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (
+        reason === "DEPLOYMENT_INTENT_NOT_FOUND" ||
+        reason.startsWith("DEPLOYMENT_NOT_KNOWN_GOOD:") ||
+        reason === "ACTIVATION_IDEMPOTENCY_IDENTITY_CONFLICT" ||
+        reason.startsWith("DEPLOYMENT_INTENT_IDENTITY_INVALID:")
+      ) {
+        return { status: "BLOCKED", reason, activation: null };
+      }
+      throw error;
+    }
+  }
+  private legacyMutationDisabled(): boolean { return true; }
   async activate(intentKey: string, workerId: string): Promise<ActivationResult> {
+    if (this.legacyMutationDisabled()) return { status: "BLOCKED", reason: "INDEPENDENT_ACTIVATION_PATH_REQUIRED", intent: null, cutover: { attempted: false, ok: false, reason: "DURABLE_TARGET_BINDING_NOT_VERIFIED", activeTarget: null } };
     if (!this.intents) {
       return { status: "BLOCKED", reason: "NO_INTENT_SERVICE", intent: null,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
@@ -310,6 +359,7 @@ export class DeploymentActivationService {
     };
   }
   async rollback(intentKey: string, workerId: string): Promise<ActivationResult> {
+    if (this.legacyMutationDisabled()) return { status: "BLOCKED", reason: "INDEPENDENT_ROLLBACK_PATH_REQUIRED", intent: null, cutover: { attempted: false, ok: false, reason: "DURABLE_PREVIOUS_TARGET_BINDING_NOT_VERIFIED", activeTarget: null } };
     if (!this.intents) {
       return { status: "BLOCKED", reason: "NO_INTENT_SERVICE", intent: null,
                cutover: { attempted: false, ok: false, reason: null, activeTarget: null } };
@@ -427,11 +477,54 @@ export class DeploymentActivationService {
    * Preserves UNKNOWN / BLOCKED verdicts without falsifying them.
    * ACTIVE + UNHEALTHY -> HEALTH_DEGRADED via the existing fenced CAS.
    */
+  async listHealthCandidatesAfterCursor(afterActivationId: string | null, limit: number, environment?: string) {
+    if (!this.activationStore) throw new Error("ACTIVATION_STORE_UNAVAILABLE");
+    return this.activationStore.listHealthCandidatesAfterCursor(afterActivationId, limit, environment);
+  }
+
+  async getHealthCheckpoint(scopeKey: string) {
+    if (!this.activationStore) throw new Error("ACTIVATION_HEALTH_CHECKPOINT_UNAVAILABLE");
+    return this.activationStore.getHealthCheckpoint(scopeKey);
+  }
+
+  async setHealthCheckpoint(scopeKey: string, expectedGeneration: number, nextCursor: string | null, now = Date.now()) {
+    if (!this.activationStore) throw new Error("ACTIVATION_HEALTH_CHECKPOINT_UNAVAILABLE");
+    return this.activationStore.setHealthCheckpoint(scopeKey, expectedGeneration, nextCursor, now);
+  }
+
+  async observeActivationHealth(activationId: string, workerId: string): Promise<ActiveHealthObservationResult> {
+    const observedAt = Date.now();
+    const store = this.activationStore;
+    if (!store) return { status: "BLOCKED", verdict: null, reason: "ACTIVATION_STORE_UNAVAILABLE", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+    let leaseOwner: string | null = null;
+    let fencingToken: number | null = null;
+    try {
+      const current = await store.get(activationId);
+      if (!current) return { status: "BLOCKED", verdict: null, reason: "ACTIVATION_NOT_FOUND", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+      if (current.status !== "ACTIVE" && current.status !== "HEALTH_DEGRADED") return { status: "NOT_ACTIVE", verdict: null, reason: "ACTIVATION_NOT_HEALTH_MONITORED:" + current.status, intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+      const leaseResult = await store.acquireLease(activationId, workerId, 30000, globalThis.crypto.randomUUID(), observedAt);
+      if (leaseResult.status !== "ACQUIRED" && leaseResult.status !== "ALREADY_OWNED") return { status: "BLOCKED", verdict: null, reason: "ACTIVATION_LEASE_" + leaseResult.status, intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+      leaseOwner = leaseResult.ownerId;
+      fencingToken = leaseResult.fencingToken;
+      const leased = await store.get(activationId);
+      if (!leased || leased.status !== "ACTIVE" && leased.status !== "HEALTH_DEGRADED" || leased.lease_owner !== leaseOwner || leased.fencing_token !== fencingToken) return { status: "BLOCKED", verdict: null, reason: "ACTIVATION_LEASE_READBACK_MISMATCH", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+      const recorded = await store.recordHealthObservation({ activationId, eventId: globalThis.crypto.randomUUID(), expectedVersion: leased.version, expectedStatus: leased.status, ownerId: leaseOwner, fencingToken, actor: workerId, verdict: "UNKNOWN", observedAt, now: Date.now(), provider: this.router.kind, providerStatus: "TARGET_BINDING_NOT_VERIFIED", evidence: { reason: "TARGET_BINDING_NOT_VERIFIED", routerHealthCallMade: false, deploymentId: leased.deployment_id, imageDigest: leased.image_digest } });
+      if (!recorded.recorded) return { status: "BLOCKED", verdict: null, reason: "HEALTH_OBSERVATION_FENCED_OR_STALE", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+      return { status: "OBSERVED", verdict: "UNKNOWN", reason: "TARGET_BINDING_NOT_VERIFIED", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+    } catch (error) {
+      return { status: "BLOCKED", verdict: null, reason: "HEALTH_OBSERVATION_ERROR:" + (error instanceof Error ? error.message : String(error)), intent: null, providerTargetId: null, observedAt, transitionedTo: null };
+    } finally {
+      if (leaseOwner !== null && fencingToken !== null) {
+        await store.releaseLease(activationId, leaseOwner, fencingToken, globalThis.crypto.randomUUID(), Date.now()).catch(() => false);
+      }
+    }
+  }
   async observeActiveHealth(
     intentKey: string,
     workerId: string,
   ): Promise<ActiveHealthObservationResult> {
     const observedAt = Date.now();
+    if (this.legacyMutationDisabled()) return { status: "BLOCKED", verdict: null, reason: "LEGACY_INTENT_HEALTH_PATH_DISABLED", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
     if (!this.intents) {
       return { status: "BLOCKED", verdict: null, reason: "NO_INTENT_SERVICE",
                intent: null, providerTargetId: null, observedAt, transitionedTo: null };

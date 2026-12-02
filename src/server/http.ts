@@ -18,6 +18,7 @@ import { requireSession } from "./auth-middleware";
 import { createRecoveryRouter } from "../api/recovery/routes";
 import { createAuthRouter } from "../api/auth/routes";
 import { createProjectsRouter, createExecutionsRouter } from "../api/projects/routes";
+import { createAwsEcsIdentityRouter } from "../api/aws/ecs-identity-routes";
 import type { KernelServices } from "../core/kernel";
 import type { IdempotencyBackend } from "./idempotency";
 import { RateLimiter, type RateLimitOptions, type RateLimitBucket } from "./rate-limit";
@@ -290,6 +291,8 @@ export function createHttpApp(deps: HttpAppDeps): Application {
   app.use("/api/executions", protectedApiMw);
   app.use("/api/projects", createProjectsRouter(deps.services));
   app.use("/api/executions", createExecutionsRouter(deps.services));
+  app.use("/api/aws/ecs", protectedApiMw);
+  app.use("/api/aws/ecs", createAwsEcsIdentityRouter(deps.services));
   app.use("/api/recovery", (req: any, res, next) => {
     sessionMw(req, res, (err?: unknown) => {
       if (err) {

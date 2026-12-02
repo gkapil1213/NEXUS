@@ -92,10 +92,14 @@ import { ProductionReleaseEnforcementService } from "./production-release-enforc
 import { ReleaseExecutionGate } from "./release-execution-gate";
 import { ReleaseDeploymentExecutor } from "./release-deployment-executor";
 import { DeploymentActivationService } from "./deployment-activation-service";
+import { DeploymentActivationStore } from "./deployment-activation-store";
 import { NoopTrafficRouter } from "./traffic-router";
 import { discoverTrafficRouter } from "./traffic-router-factory";
 import { ReleaseDeploymentBridge } from "./deployment-release-bridge";
 import { ReleaseDeploymentIntentService } from "./release-deployment-intent";
+import { AwsEcsIdentityService } from "./aws-ecs-identity-service";
+import { AwsEcsIdentityResolver } from "./aws-ecs-identity-resolver";
+import { SpawnAwsCliRunner } from "./aws-traffic-router";
 import { DockerDeploymentObserver } from "./docker-deployment-observer";
 import type { CicdReconciliationService } from "./cicd-reconciliation.service";
 import type { CicdReconciliationScheduler } from "./cicd-reconciliation-scheduler";
@@ -164,6 +168,8 @@ export interface KernelServices {
   // engine is unavailable; callers must handle that honestly.
   executionStore: ExecutionStore | undefined;
   releaseIntents: ReleaseDeploymentIntentService | undefined;
+  // Phase 310: explicitly invoked, read-only AWS ECS identity inspection.
+  awsEcsIdentity: AwsEcsIdentityService | undefined;
   // Phase 227: production activation + traffic cutover lifecycle.
   deploymentActivationService: DeploymentActivationService | undefined;
   // Phase 178: read-only operational inspection of durable recovery state.
@@ -791,6 +797,14 @@ const memberships = new ProjectMembershipStore(rawDb);
           )
         : undefined;
 
+      // Inert until awsEcsIdentity.resolve() is explicitly called.
+      const awsEcsIdentity = releaseIntents
+        ? new AwsEcsIdentityService(
+            releaseIntents,
+            new AwsEcsIdentityResolver(new SpawnAwsCliRunner()),
+          )
+        : undefined;
+
       // Phase 167: read-only audit/provenance service. Optional - only
       // constructed when the durable execution store is available. It is
       // the same connection the runtime uses; no second store.
@@ -859,10 +873,12 @@ const memberships = new ProjectMembershipStore(rawDb);
       // Phase 227: activation lifecycle. NoopTrafficRouter is the honest default
       // because no reverse proxy / load balancer / service mesh exists in this
       // environment. Real cutover attempts return BLOCKED.
+      const activationStore = this.pgClient ? new DeploymentActivationStore(new PgAsyncEngine(this.pgClient)) : undefined;
       const deploymentActivationService = new DeploymentActivationService(
         releaseIntents,
         (await discoverTrafficRouter()).router,
         deploymentHistory,
+        activationStore,
       );
 
       // Phase 104: durable release recovery. Runs once at boot, only when
@@ -1015,6 +1031,7 @@ const memberships = new ProjectMembershipStore(rawDb);
         // Phase 131: exposed for the engineering execution path.
         executionStore: this.executionStore,
         releaseIntents,
+        awsEcsIdentity,
         auditProvenance,
         operationalHealth: () => this.operationalHealth(),
         recoveryOperations,
@@ -1090,6 +1107,20 @@ const memberships = new ProjectMembershipStore(rawDb);
    */
   async startRecoverySupervisor(): Promise<void> {
     if (!CONFIG.recovery.enabled) return;
+    if (!this.executionStore?.hasPostgresAsyncBackend()) {
+      throw Err.startup(
+        "RECOVERY_DISTRIBUTED_LEASE_UNAVAILABLE",
+        "recovery supervisor requires a PostgreSQL-backed ExecutionStore for durable lease ownership",
+      );
+    }
+    if (!this.services?.releaseIntents) {
+      throw Err.startup("RECOVERY_INTENTS_UNAVAILABLE", "durable release intent service is unavailable");
+    }
+    const leaseIntervalMs = CONFIG.recovery.intervalMs;
+    if (!Number.isSafeInteger(leaseIntervalMs) || leaseIntervalMs <= 0) {
+      throw Err.startup("RECOVERY_INTERVAL_INVALID", "recovery interval must be a positive safe integer");
+    }
+    const leaseTtlMs = Math.max(leaseIntervalMs * 3, 90_000);
     if (!this.recoveryExecutor || !this.recoveryWorkerId) {
       throw Err.startup(
         "RECOVERY_NOT_WIRED",
@@ -1106,6 +1137,10 @@ const memberships = new ProjectMembershipStore(rawDb);
         // recovery tick. Same timer, same lifecycle, same shutdown path.
         activation: this.services.deploymentActivationService,
         intents: this.services.releaseIntents,
+        supervisorLease: {
+          scopeKey: "release-recovery-supervisor/__global__",
+          ttlMs: leaseTtlMs,
+        },
       });
     }
     await this.recoverySupervisor.start();
@@ -1216,9 +1251,9 @@ const memberships = new ProjectMembershipStore(rawDb);
 
   /** Execute exactly one recovery cycle, respecting the supervisor's no-overlap guard. */
   async runRecoveryNow(): Promise<RecoveryRunReport | null> {
-    if (this.recoverySupervisor) return this.recoverySupervisor.runNow();
-    if (this.recoveryExecutor) return this.recoveryExecutor.runOnce();
-    return null;
+    // Never execute recovery directly: the started supervisor enforces durable lease ownership.
+    if (!this.recoverySupervisor) return null;
+    return this.recoverySupervisor.runNow();
   }
 
   /** Supervisor lifecycle status, or null when no supervisor has been constructed. */
