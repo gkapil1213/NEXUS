@@ -78,6 +78,7 @@ export interface CloudActivationAdapter {
 export interface AwsCloudActivationAdapterOptions {
   config?: AwsTrafficRouterConfig;
   cli: AwsCliRunner;
+  identityTimeoutMs?: number;
 }
 
 function operation<T>(
@@ -229,10 +230,20 @@ export class AwsCloudActivationAdapter implements CloudActivationAdapter {
   private readonly config: AwsTrafficRouterConfig;
   private readonly cli: AwsCliRunner;
   private readonly router: AWSTrafficRouter;
+  private readonly identityTimeoutMs: number;
 
   constructor(options: AwsCloudActivationAdapterOptions) {
     this.config = options.config ?? readAwsTrafficRouterConfig();
     this.cli = options.cli;
+    this.identityTimeoutMs = options.identityTimeoutMs ?? 5000;
+
+    if (
+      !Number.isSafeInteger(this.identityTimeoutMs) ||
+      this.identityTimeoutMs < 100 ||
+      this.identityTimeoutMs > 10000
+    ) {
+      throw new Error("AWS_IDENTITY_TIMEOUT_OUT_OF_RANGE");
+    }
 
     // All router AWS calls must pass through the read-only boundary.
     const guardedCli: AwsCliRunner = {
@@ -284,10 +295,10 @@ export class AwsCloudActivationAdapter implements CloudActivationAdapter {
     }
 
     try {
-      const response = await this.runReadOnly([
-        "sts",
-        "get-caller-identity",
-      ]);
+      const response = await this.runReadOnly(
+        ["sts", "get-caller-identity"],
+        this.identityTimeoutMs,
+      );
 
       if (!response.ok) {
         return {

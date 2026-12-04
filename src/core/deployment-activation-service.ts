@@ -19,6 +19,8 @@ import { NO_TRAFFIC_ROUTER_REASON } from "./traffic-router";
 import type { RouterHealthVerdict } from "./traffic-router";
 import { DeploymentActivationStore } from "./deployment-activation-store";
 import type { DeploymentActivation } from "./deployment-activation-store";
+import type { CloudActivationAdapter } from "./cloud-activation-adapters";
+import type { ProviderIdentityAssessment } from "./cloud-activation-contracts";
 
 export interface PreviousTargetBinding {
   deploymentId: string;
@@ -68,6 +70,7 @@ export class DeploymentActivationService {
     private readonly router: TrafficRouter,
     private readonly history?: DeploymentHistoryService,
     private readonly activationStore?: DeploymentActivationStore,
+    private readonly cloudAdapter?: CloudActivationAdapter,
   ) {}
 
   private async capturePreviousTarget(
@@ -508,7 +511,75 @@ export class DeploymentActivationService {
       fencingToken = leaseResult.fencingToken;
       const leased = await store.get(activationId);
       if (!leased || leased.status !== "ACTIVE" && leased.status !== "HEALTH_DEGRADED" || leased.lease_owner !== leaseOwner || leased.fencing_token !== fencingToken) return { status: "BLOCKED", verdict: null, reason: "ACTIVATION_LEASE_READBACK_MISMATCH", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
-      const recorded = await store.recordHealthObservation({ activationId, eventId: globalThis.crypto.randomUUID(), expectedVersion: leased.version, expectedStatus: leased.status, ownerId: leaseOwner, fencingToken, actor: workerId, verdict: "UNKNOWN", observedAt, now: Date.now(), provider: this.router.kind, providerStatus: "TARGET_BINDING_NOT_VERIFIED", evidence: { reason: "TARGET_BINDING_NOT_VERIFIED", routerHealthCallMade: false, deploymentId: leased.deployment_id, imageDigest: leased.image_digest } });
+      let identityAssessment: ProviderIdentityAssessment | null = null;
+
+      if (this.cloudAdapter) {
+        try {
+          identityAssessment = await this.cloudAdapter.inspectIdentity();
+        } catch {
+          identityAssessment = {
+            provider: this.cloudAdapter.provider,
+            status: "BLOCKED",
+            identity: null,
+            reason: "CLOUD_IDENTITY_INSPECTION_EXCEPTION",
+            observedAt: Date.now(),
+          };
+        }
+
+        const providerRecorded = await store.recordProviderObservation({
+          activationId,
+          eventId: globalThis.crypto.randomUUID(),
+          expectedVersion: leased.version,
+          expectedStatus: leased.status,
+          ownerId: leaseOwner,
+          fencingToken,
+          actor: workerId,
+          provider: identityAssessment.provider,
+          observedAt: identityAssessment.observedAt,
+          now: Date.now(),
+          evidence: {
+            operation: "inspect-identity",
+            status: identityAssessment.status,
+            identity: identityAssessment.identity,
+            reason: identityAssessment.reason,
+          },
+        });
+
+        if (!providerRecorded.recorded) {
+          return {
+            status: "BLOCKED",
+            verdict: null,
+            reason: "PROVIDER_IDENTITY_OBSERVATION_FENCED_OR_STALE",
+            intent: null,
+            providerTargetId: null,
+            observedAt,
+            transitionedTo: null,
+          };
+        }
+      }
+
+      const recorded = await store.recordHealthObservation({
+        activationId,
+        eventId: globalThis.crypto.randomUUID(),
+        expectedVersion: leased.version,
+        expectedStatus: leased.status,
+        ownerId: leaseOwner,
+        fencingToken,
+        actor: workerId,
+        verdict: "UNKNOWN",
+        observedAt,
+        now: Date.now(),
+        provider: this.router.kind,
+        providerStatus: "TARGET_BINDING_NOT_VERIFIED",
+        evidence: {
+          reason: "TARGET_BINDING_NOT_VERIFIED",
+          routerHealthCallMade: false,
+          deploymentId: leased.deployment_id,
+          imageDigest: leased.image_digest,
+          identityObservationStatus: identityAssessment?.status ?? "NOT_EXECUTED",
+          identityObservationReason: identityAssessment?.reason ?? null,
+        },
+      });
       if (!recorded.recorded) return { status: "BLOCKED", verdict: null, reason: "HEALTH_OBSERVATION_FENCED_OR_STALE", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
       return { status: "OBSERVED", verdict: "UNKNOWN", reason: "TARGET_BINDING_NOT_VERIFIED", intent: null, providerTargetId: null, observedAt, transitionedTo: null };
     } catch (error) {

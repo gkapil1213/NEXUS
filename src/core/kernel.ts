@@ -93,6 +93,7 @@ import { ReleaseExecutionGate } from "./release-execution-gate";
 import { ReleaseDeploymentExecutor } from "./release-deployment-executor";
 import { DeploymentActivationService } from "./deployment-activation-service";
 import { DeploymentActivationStore } from "./deployment-activation-store";
+import { createCloudActivationAdapter } from "./cloud-activation-adapters";
 import { NoopTrafficRouter } from "./traffic-router";
 import { discoverTrafficRouter } from "./traffic-router-factory";
 import { ReleaseDeploymentBridge } from "./deployment-release-bridge";
@@ -874,11 +875,20 @@ const memberships = new ProjectMembershipStore(rawDb);
       // because no reverse proxy / load balancer / service mesh exists in this
       // environment. Real cutover attempts return BLOCKED.
       const activationStore = this.pgClient ? new DeploymentActivationStore(new PgAsyncEngine(this.pgClient)) : undefined;
+      const trafficRouterDiscovery = await discoverTrafficRouter();
+      const cloudActivationAdapter =
+        trafficRouterDiscovery.kind === "noop-no-config"
+          ? undefined
+          : createCloudActivationAdapter("aws", {
+              cli: new SpawnAwsCliRunner(),
+            });
+
       const deploymentActivationService = new DeploymentActivationService(
         releaseIntents,
-        (await discoverTrafficRouter()).router,
+        trafficRouterDiscovery.router,
         deploymentHistory,
         activationStore,
+        cloudActivationAdapter,
       );
 
       // Phase 104: durable release recovery. Runs once at boot, only when
