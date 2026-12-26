@@ -1,0 +1,170 @@
+// src/api/github/routes.ts
+//
+// Phase 314: authenticated GitHub API surface (personal connection + repo
+// reads). Mounted behind protectedApiMw (session + rate limit) in http.ts.
+//
+// Actor is ALWAYS req.actor (from requireSession). Never a browser-supplied id.
+// Every handler resolves credentials via GitHubCredentialResolver (explicit
+// identity, owner-scoped); never returns credential material.
+
+import { Router } from "express";
+import { Err } from "../../core/errors";
+import { sendError } from "../../server/errors";
+import type { KernelServices } from "../../core/kernel";
+import type { PolicyActor } from "../../core/github/github-authorization-policy";
+
+export interface GitHubRouterDeps {
+  services: KernelServices;
+}
+
+function requireGitHub(services: KernelServices) {
+  if (!services.githubCredentials || !services.githubResolver || !services.githubApiClient) {
+    throw Err.startup("GITHUB_NOT_WIRED", "GitHub integration is not configured (NEXUS_GITHUB_CREDENTIALS_KEY missing or subsystem not wired)");
+  }
+  return {
+    repo: services.githubCredentials,
+    resolver: services.githubResolver,
+    api: services.githubApiClient,
+    audit: services.githubAudit,
+  };
+}
+
+function policyActor(actor: any): PolicyActor {
+  return { id: actor.id, status: actor.status, role: actor.role };
+}
+function auditBase(actor: any, requestId: string) {
+  return { actor: { id: actor.id, email: actor.email, role: actor.role }, requestId };
+}
+
+export function createGitHubRouter(deps: GitHubRouterDeps): Router {
+  const router = Router();
+
+  // -------- GET /api/github/connection --------
+  router.get("/connection", async (req: any, res) => {
+    try {
+      const { repo } = requireGitHub(deps.services);
+      const meta = repo.getActivePersonalConnection(req.actor.id);
+      res.json({ requestId: req.requestId, data: { connection: meta } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  // -------- POST /api/github/connection/pat --------
+  // Body: { token: string, scopes?: string }
+  // Verifies the token against the real GitHub API (/user) BEFORE persisting.
+  router.post("/connection/pat", async (req: any, res) => {
+    try {
+      const { repo, api, audit } = requireGitHub(deps.services);
+      const token = req.body?.token;
+      if (typeof token !== "string" || token.length === 0) {
+        throw Err.validation("GITHUB_TOKEN_REQUIRED", "token is required");
+      }
+      const enc = (deps.services.githubCredentials as any);
+      // Verify the token against GitHub before storing it. We cannot use the
+      // api client (it needs a handle); call fetch directly here for verification.
+      const base = "https://api.github.com";
+      const resUser = await fetch(`${base}/user`, {
+        headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
+      });
+      if (resUser.status === 401) throw Err.auth("GITHUB_UNAUTHORIZED", "GitHub rejected the token (401)");
+      if (!resUser.ok) throw Err.runtime("GITHUB_VERIFY_FAILED", `GitHub verification failed (${resUser.status})`);
+      const u = await resUser.json() as { id: number; login: string };
+      // Persist encrypted (AAD bound to actor.id). kid from the encryption provider
+      // is supplied by the repo — use a stable kid string from env or 'k1'.
+      const kid = process.env.NEXUS_GITHUB_CREDENTIALS_KID ?? "k1";
+      const now = Date.now();
+      const id = "ghc_" + now + "_" + Math.random().toString(36).slice(2, 10);
+      const meta = repo.createPersonalConnection({
+        id, userId: req.actor.id, githubUserId: Number(u.id), githubLogin: u.login,
+        rawToken: token, scopes: typeof req.body?.scopes === "string" ? req.body.scopes : "repo",
+        kid, now,
+      });
+      if (audit) {
+        await audit.recordConnectionCreated(
+          { ...auditBase(req.actor, req.requestId), credentialIdentityType: "PERSONAL_USER", githubLogin: u.login, githubUserId: Number(u.id) },
+          meta.id,
+        );
+        await audit.recordConnectionVerified(
+          { ...auditBase(req.actor, req.requestId), credentialIdentityType: "PERSONAL_USER", githubLogin: u.login, githubUserId: Number(u.id) },
+          meta.id,
+        );
+      }
+      res.json({ requestId: req.requestId, data: { connection: meta } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  // -------- POST /api/github/connection/disconnect --------
+  router.post("/connection/disconnect", async (req: any, res) => {
+    try {
+      const { repo, audit } = requireGitHub(deps.services);
+      const existing = repo.getActivePersonalConnection(req.actor.id);
+      const revoked = repo.revokePersonalConnection(req.actor.id, Date.now());
+      if (revoked && existing && audit) {
+        await audit.recordConnectionRevoked(
+          { ...auditBase(req.actor, req.requestId), credentialIdentityType: "PERSONAL_USER", githubLogin: existing.githubLogin, githubUserId: existing.githubUserId },
+          existing.id,
+        );
+      }
+      res.json({ requestId: req.requestId, data: { revoked } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  // -------- GET /api/github/repositories --------
+  router.get("/repositories", async (req: any, res) => {
+    try {
+      const { resolver, api, audit } = requireGitHub(deps.services);
+      const outcome = resolver.resolvePersonal(policyActor(req.actor), "personal.connection.use");
+      if (outcome.blocked) {
+        if (audit) await audit.recordAuthorizationDenied(auditBase(req.actor, req.requestId), "github.repository.read", outcome.reason);
+        return res.json({ requestId: req.requestId, data: { blocked: true, reason: outcome.reason, repositories: [] } });
+      }
+      const r = await api.listRepos(outcome.handle);
+      if (audit) await audit.recordRepositoryRead({ ...auditBase(req.actor, req.requestId), credentialIdentityType: "PERSONAL_USER" }, null, "listRepositories");
+      res.json({ requestId: req.requestId, data: { repositories: r.data, rate: r.rate } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  // -------- GET /api/github/repositories/:owner/:repo/branches --------
+  router.get("/repositories/:owner/:repo/branches", async (req: any, res) => {
+    try {
+      const { resolver, api, audit } = requireGitHub(deps.services);
+      const outcome = resolver.resolvePersonal(policyActor(req.actor), "personal.connection.use");
+      if (outcome.blocked) {
+        if (audit) await audit.recordAuthorizationDenied(auditBase(req.actor, req.requestId), "github.repository.read", outcome.reason);
+        return res.json({ requestId: req.requestId, data: { blocked: true, reason: outcome.reason, branches: [] } });
+      }
+      const owner = String(req.params.owner), name = String(req.params.repo);
+      const r = await api.listBranches(outcome.handle, owner, name);
+      if (audit) await audit.recordRepositoryRead({ ...auditBase(req.actor, req.requestId), credentialIdentityType: "PERSONAL_USER", repository: { owner, name } }, { owner, name }, "listBranches");
+      res.json({ requestId: req.requestId, data: { branches: r.data, rate: r.rate } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  // -------- GET /api/github/repositories/:owner/:repo/commits --------
+  router.get("/repositories/:owner/:repo/commits", async (req: any, res) => {
+    try {
+      const { resolver, api, audit } = requireGitHub(deps.services);
+      const outcome = resolver.resolvePersonal(policyActor(req.actor), "personal.connection.use");
+      if (outcome.blocked) {
+        if (audit) await audit.recordAuthorizationDenied(auditBase(req.actor, req.requestId), "github.repository.read", outcome.reason);
+        return res.json({ requestId: req.requestId, data: { blocked: true, reason: outcome.reason, commits: [] } });
+      }
+      const owner = String(req.params.owner), name = String(req.params.repo);
+      const r = await api.listCommits(outcome.handle, owner, name);
+      if (audit) await audit.recordRepositoryRead({ ...auditBase(req.actor, req.requestId), credentialIdentityType: "PERSONAL_USER", repository: { owner, name } }, { owner, name }, "listCommits");
+      res.json({ requestId: req.requestId, data: { commits: r.data, rate: r.rate } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  // -------- GET /api/github/rate-limit --------
+  router.get("/rate-limit", async (req: any, res) => {
+    try {
+      const { resolver, api } = requireGitHub(deps.services);
+      const outcome = resolver.resolvePersonal(policyActor(req.actor), "personal.connection.read");
+      if (outcome.blocked) return res.json({ requestId: req.requestId, data: { blocked: true, reason: outcome.reason, rate: null } });
+      const r = await api.getRateLimit(outcome.handle);
+      res.json({ requestId: req.requestId, data: { rate: r.rate } });
+    } catch (e) { sendError(res, req.requestId, e); }
+  });
+
+  return router;
+}

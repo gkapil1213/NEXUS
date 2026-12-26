@@ -1,15 +1,15 @@
 /**
- * NEXUS Phase 2 â€” Pass 3: Workspace & sandbox isolation.
+ * NEXUS Phase 2 ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â Pass 3: Workspace & sandbox isolation.
  *
- *   WorkspaceService  â€” lifecycle (CREATINGâ†’READYâ†’ACTIVEâ†’CLEANINGâ†’DESTROYED),
+ *   WorkspaceService  ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â lifecycle (CREATINGÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢READYÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ACTIVEÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢CLEANINGÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢DESTROYED),
  *                       TTL, ownership, idempotent cleanup, honest failure.
- *   FileAccessPolicy  â€” the SINGLE centralized path/containment gate. Every
+ *   FileAccessPolicy  ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â the SINGLE centralized path/containment gate. Every
  *                       file operation routes through it; agents never check
  *                       paths themselves.
- *   ExecutionSandbox  â€” abstraction + BrowserSandbox. This runtime provides a
+ *   ExecutionSandbox  ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â abstraction + BrowserSandbox. This runtime provides a
  *                       LOGICAL_BOUNDARY (path + store confinement), NOT OS/
  *                       container/VM isolation. isolationReport() says so
- *                       explicitly â€” see IsolationBoundary.
+ *                       explicitly ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â see IsolationBoundary.
  *
  * Security posture:
  *  - Fail closed: any unresolved path, expired workspace, foreign workspace or
@@ -36,6 +36,7 @@ import type {
   WorkspaceLimits,
   WorkspaceRecord,
   WorkspaceStatus,
+  NexusEventType,
 } from "./types";
 
 /** Minimal authenticated identity for policy decisions (avoids import cycle). */
@@ -61,7 +62,7 @@ const WORKSPACE_TRANSITIONS: Record<WorkspaceStatus, WorkspaceStatus[]> = {
   ACTIVE: ["CLEANING", "FAILED"],
   CLEANING: ["DESTROYED", "FAILED"],
   FAILED: ["CLEANING"], // allow reclaiming a failed workspace
-  DESTROYED: [], // terminal â€” a destroyed workspace is never reused
+  DESTROYED: [], // terminal ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â a destroyed workspace is never reused
 };
 
 function canTransition(from: WorkspaceStatus, to: WorkspaceStatus): boolean {
@@ -79,7 +80,7 @@ export interface PathDecision {
 
 /**
  * Centralized file-access gate. Given a workspace and a requested path, decide
- * whether the path is inside this workspace's boundary. Pure â€” no side
+ * whether the path is inside this workspace's boundary. Pure ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no side
  * effects; the caller performs audit/event. Fail closed.
  */
 export class FileAccessPolicy {
@@ -190,7 +191,7 @@ export class WorkspaceService {
     await this.auditWs(actor, "workspace.created", ws, "allow", { project_id: ws.project_id, execution_id: ws.execution_id });
     await this.emitWs("workspace.created", ws, { status: ws.status });
 
-    // Provisioning is synchronous in this runtime; move CREATING â†’ READY.
+    // Provisioning is synchronous in this runtime; move CREATING ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ READY.
     return this.transition(actor, ws.id, "READY");
   }
 
@@ -201,7 +202,7 @@ export class WorkspaceService {
     return ws;
   }
 
-  /** Activate (READY â†’ ACTIVE). Expired workspaces are BLOCKED, never activated. */
+  /** Activate (READY ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ ACTIVE). Expired workspaces are BLOCKED, never activated. */
   async activate(actor: WorkspaceActor, id: string): Promise<WorkspaceRecord> {
     const ws = await this.mustGet(id);
     await authorizeProject(this.svc, actor, "workspace:create", ws.project_id);
@@ -215,7 +216,7 @@ export class WorkspaceService {
   }
 
   /**
-   * Cleanup: remove all files and move to DESTROYED. IDEMPOTENT â€” cleaning an
+   * Cleanup: remove all files and move to DESTROYED. IDEMPOTENT ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â cleaning an
    * already-destroyed workspace is a no-op that returns the existing record.
    * A failed cleanup is recorded honestly as FAILED, never swallowed.
    */
@@ -223,34 +224,114 @@ export class WorkspaceService {
     const ws = await this.mustGet(id);
     await authorizeProject(this.svc, actor, "workspace:delete", ws.project_id);
 
-    // Idempotency: already terminal.
     if (ws.status === "DESTROYED") return ws;
 
-    await this.auditWs(actor, "workspace.cleanup.started", ws, "info", {});
-    await this.emitWs("workspace.cleanup.started", ws, {});
+    // Telemetry must never prevent or reverse the cleanup operation.
+    const emitCleanupTelemetry = async (
+      action: Parameters<WorkspaceServices["events"]["emit"]>[0]["type"],
+      record: WorkspaceRecord,
+      result: "info" | "allow" | "error",
+      metadata: Record<string, unknown>,
+    ): Promise<void> => {
+      try {
+        await this.auditWs(actor, action, record, result, metadata);
+      } catch {
+        // Storage state remains authoritative if audit is unavailable.
+      }
+      try {
+        await this.emitWs(action, record, metadata);
+      } catch {
+        // Event delivery is independent of cleanup success.
+      }
+    };
+
+    await emitCleanupTelemetry(
+      "workspace.cleanup.started",
+      ws,
+      "info",
+      {},
+    );
+
+    let removedCount = 0;
 
     try {
       await this.transition(actor, id, "CLEANING");
-      // Remove every file owned by this workspace (and only this workspace).
-      const files = await this.svc.engine.byIndex<WorkspaceFileRecord>("workspace_files", "byWorkspace", id);
-      for (const f of files) await this.svc.engine.del("workspace_files", f.id);
+
+      const files = await this.svc.engine.byIndex<WorkspaceFileRecord>(
+        "workspace_files",
+        "byWorkspace",
+        id,
+      );
+
+      for (const file of files) {
+        await this.svc.engine.del("workspace_files", file.id);
+        removedCount++;
+      }
+
       const cleaned = await this.transition(actor, id, "DESTROYED");
       cleaned.file_count = 0;
       cleaned.total_bytes = 0;
       await this.svc.engine.put("workspaces", cleaned.id, cleaned);
-      await this.auditWs(actor, "workspace.cleanup.completed", cleaned, "allow", { files_removed: files.length });
-      await this.emitWs("workspace.cleanup.completed", cleaned, { files_removed: files.length });
+
+      await emitCleanupTelemetry(
+        "workspace.cleanup.completed",
+        cleaned,
+        "allow",
+        { files_removed: removedCount },
+      );
+
       return cleaned;
-    } catch (e) {
-      // Record the failure honestly; leave the workspace in FAILED so it is
-      // visible and retryable â€” never pretend cleanup succeeded.
-      await this.svc.engine.put("workspaces", id, { ...ws, status: "FAILED", updated_at: Date.now() });
-      await this.auditWs(actor, "workspace.cleanup.failed", ws, "error", { reason: (e as Error).message });
-      await this.emitWs("workspace.cleanup.failed", ws, { reason: (e as Error).message });
-      throw e;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+
+      // Preserve DESTROYED if the terminal transition was already persisted.
+      // Never regress a terminal workspace because a later operation failed.
+      try {
+        const current = await this.mustGet(id);
+
+        if (current.status !== "DESTROYED") {
+          let remaining: WorkspaceFileRecord[] | null = null;
+
+          try {
+            remaining = await this.svc.engine.byIndex<WorkspaceFileRecord>(
+              "workspace_files",
+              "byWorkspace",
+              id,
+            );
+          } catch {
+            // Keep the last known counts if the file index is unavailable.
+          }
+
+          const failed: WorkspaceRecord = {
+            ...current,
+            status: "FAILED",
+            file_count: remaining?.length ?? current.file_count,
+            total_bytes: remaining
+              ? remaining.reduce((total, file) => total + file.size, 0)
+              : current.total_bytes,
+            updated_at: Date.now(),
+          };
+
+          await this.svc.engine.put("workspaces", id, failed);
+
+          await emitCleanupTelemetry(
+            "workspace.cleanup.failed",
+            failed,
+            "error",
+            {
+              reason,
+              files_removed: removedCount,
+              files_remaining: failed.file_count,
+            },
+          );
+        }
+      } catch {
+        // Failure recording is best-effort; never replace the original error.
+      }
+
+      throw error;
     }
   }
-
   /** Destroy: terminal. A destroyed workspace cannot be reused or re-activated. */
   async destroy(actor: WorkspaceActor, id: string): Promise<WorkspaceRecord> {
     const cleaned = await this.cleanup(actor, id);
@@ -261,7 +342,7 @@ export class WorkspaceService {
 
   /* ----------------------------- File operations --------------------------- */
 
-  /** Controlled read. Passes identity â†’ authorization â†’ ownership â†’ path policy. */
+  /** Controlled read. Passes identity ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ authorization ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ ownership ÃƒÂ¢Ã¢â‚¬Â Ã¢â‚¬â„¢ path policy. */
   async readFile(actor: WorkspaceActor, id: string, path: string): Promise<WorkspaceFileRecord> {
     const ws = await this.requireActive(actor, id, "read");
     await authorizeProject(this.svc, actor, "workspace:read", ws.project_id);
@@ -328,7 +409,7 @@ export class WorkspaceService {
     return file;
   }
 
-  /** Controlled listing â€” only this workspace's files are ever returned. */
+  /** Controlled listing ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â only this workspace's files are ever returned. */
   async listFiles(actor: WorkspaceActor, id: string): Promise<WorkspaceFileRecord[]> {
     const ws = await this.requireActive(actor, id, "list");
     await authorizeProject(this.svc, actor, "workspace:read", ws.project_id);
@@ -589,7 +670,7 @@ export class WorkspaceService {
 
     if (ws.status !== "ACTIVE") {
       await this.auditWs(actor, "workspace.access.denied", ws, "deny", { op, reason: `workspace is ${ws.status}, not ACTIVE` });
-      throw Err.security("WORKSPACE_NOT_ACTIVE", `workspace is ${ws.status} â€” file operations require ACTIVE`);
+      throw Err.security("WORKSPACE_NOT_ACTIVE", `workspace is ${ws.status} ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â file operations require ACTIVE`);
     }
     if (this.isExpired(ws)) {
       await this.auditWs(actor, "workspace.expired", ws, "deny", { op, reason: "ttl elapsed" });
@@ -641,7 +722,7 @@ export class WorkspaceService {
 /**
  * Browser sandbox. Provides a LOGICAL_BOUNDARY: every operation is confined to
  * the workspace store via FileAccessPolicy. This is NOT OS/container/VM
- * isolation â€” isolationReport() states that plainly so nothing downstream can
+ * isolation ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â isolationReport() states that plainly so nothing downstream can
  * claim stronger guarantees than exist.
  */
 export class BrowserSandbox implements ExecutionSandbox {
@@ -653,7 +734,7 @@ export class BrowserSandbox implements ExecutionSandbox {
       available: true,
       boundary: "LOGICAL_BOUNDARY",
       filesystem: "workspace-scoped object store; no host filesystem access; paths confined by FileAccessPolicy",
-      process: "single browser runtime â€” no separate process boundary",
+      process: "single browser runtime ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â no separate process boundary",
       network: "no network access granted to sandbox operations",
       reason: "OS/container/VM isolation is UNAVAILABLE in a browser runtime; only logical path/store confinement is provided",
     };
@@ -671,7 +752,7 @@ export class BrowserSandbox implements ExecutionSandbox {
   /**
    * Execute a structured, allow-listed file operation. No arbitrary commands:
    * only read/list/exists/write within the workspace. Output is bounded by
-   * max_output_bytes and is never silently truncated for security purposes â€”
+   * max_output_bytes and is never silently truncated for security purposes ÃƒÂ¢Ã¢â€šÂ¬Ã¢â‚¬Â
    * an over-limit read is BLOCKED.
    */
   async execute(
@@ -712,4 +793,3 @@ export class BrowserSandbox implements ExecutionSandbox {
     return this.workspaces.destroy(actor, id);
   }
 }
-

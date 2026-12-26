@@ -1,8 +1,8 @@
 /**
- * NEXUS Phase 1 — verification suite.
+ * NEXUS Phase 1 â€” verification suite.
  *
  * Runs against the REAL kernel, services and persistence in the current
- * runtime. Each result is PASSED / FAILED / BLOCKED with real evidence —
+ * runtime. Each result is PASSED / FAILED / BLOCKED with real evidence â€”
  * never a fabricated green. Uses a scratch project + user so it cannot
  * corrupt operator data, and cleans up after itself.
  */
@@ -10,6 +10,7 @@
 import { createAuthApi, NexusKernel } from "./kernel";
 import { can, createUserRecord, permissionsFor, validateEmail } from "./security";
 import { redactText } from "./audit";
+import { resolveEffectiveRisk } from "./execution-policy";
 import { digestOf, sha256Hex } from "./db";
 import { AgentRegistry, InspectorAgent, buildAgentContext, type Agent } from "./agents";
 import { Err, NexusError, toSystemError } from "./errors";
@@ -56,7 +57,7 @@ import type {
   WorkspaceRecord,
 } from "./types";
 
-type TestFn = () => Promise<string | void>;
+type TestFn = () => Promise<string | void> | string | void;
 
 interface TestDef {
   name: string;
@@ -103,7 +104,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
   const ownerUser: User = { ...scratchUser, id: "usr_scratch_owner", role: "OWNER", email: "scratch.owner@tests.nexus" };
   const suspendedUser: User = { ...scratchUser, id: "usr_scratch_susp", status: "suspended", email: "scratch.susp@tests.nexus" };
 
-  // Scratch records created by the suite — cleaned up at the end, and only these.
+  // Scratch records created by the suite â€” cleaned up at the end, and only these.
   const created: {
     projects: string[];
     executions: string[];
@@ -115,7 +116,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
     gitOps: string[];
   } = { projects: [], executions: [], users: [], workspaces: [], agentExecs: [], ciRuns: [], changeRequests: [], gitOps: [] };
 
-  // Pass 3 — lazily-provisioned scratch project shared by workspace tests.
+  // Pass 3 â€” lazily-provisioned scratch project shared by workspace tests.
   const p3: { projectId: string } = { projectId: "" };
   async function p3Project(): Promise<string> {
     if (!p3.projectId) {
@@ -145,6 +146,68 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
   }
 
   const tests: TestDef[] = [
+    /* PASS 2 â€” canonical minimum risk */
+    {
+      name: "TEST_RUN defaults to its canonical MEDIUM risk",
+      category: "execution-policy",
+      fn: () => {
+        assert(resolveEffectiveRisk("TEST_RUN") === "MEDIUM", "TEST_RUN must default to MEDIUM");
+      },
+    },
+    {
+      name: "TEST_RUN cannot downgrade canonical MEDIUM risk to LOW",
+      category: "execution-policy",
+      fn: () => {
+        assert(resolveEffectiveRisk("TEST_RUN", "LOW") === "MEDIUM", "TEST_RUN LOW request must resolve to MEDIUM");
+      },
+    },
+    {
+      name: "ARTIFACT_GENERATE cannot downgrade canonical MEDIUM risk to LOW",
+      category: "execution-policy",
+      fn: () => {
+        assert(resolveEffectiveRisk("ARTIFACT_GENERATE", "LOW") === "MEDIUM", "ARTIFACT_GENERATE LOW request must resolve to MEDIUM");
+      },
+    },
+    {
+      name: "PROJECT_INSPECT allows a caller to raise LOW risk to HIGH",
+      category: "execution-policy",
+      fn: () => {
+        assert(resolveEffectiveRisk("PROJECT_INSPECT", "HIGH") === "HIGH", "PROJECT_INSPECT must allow HIGH requested risk");
+      },
+    },
+    {
+      name: "TEST_RUN allows a caller to raise MEDIUM risk to CRITICAL",
+      category: "execution-policy",
+      fn: () => {
+        assert(resolveEffectiveRisk("TEST_RUN", "CRITICAL") === "CRITICAL", "TEST_RUN must allow CRITICAL requested risk");
+      },
+    },
+    {
+      name: "invalid runtime risk values are rejected",
+      category: "execution-policy",
+      fn: () => {
+        let rejected = false;
+        try {
+          resolveEffectiveRisk("TEST_RUN", "INVALID" as any);
+        } catch (error) {
+          rejected = (error as Error).message === "invalid requested risk level 'INVALID'";
+        }
+        assert(rejected, "Invalid runtime risk must be rejected");
+      },
+    },
+    {
+      name: "unsupported runtime operations are rejected",
+      category: "execution-policy",
+      fn: () => {
+        let rejected = false;
+        try {
+          resolveEffectiveRisk("UNSUPPORTED_OPERATION" as OperationType);
+        } catch (error) {
+          rejected = (error as Error).message === "unsupported operation 'UNSUPPORTED_OPERATION'";
+        }
+        assert(rejected, "Unsupported operation must be rejected");
+      },
+    },
     /* ------------------------------- kernel -------------------------------- */
     {
       name: "kernel boots in enforced order with all steps ok",
@@ -194,7 +257,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
     {
-      name: "project create → get → update → archive lifecycle persists",
+      name: "project create â†’ get â†’ update â†’ archive lifecycle persists",
       category: "projects",
       fn: async () => {
         const p = await services.projects.create(ownerUser, {
@@ -215,7 +278,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(archived.status === "ARCHIVED", "archive must persist");
         const list = await services.projects.list(ownerUser);
         assert(list.some((x) => x.id === p.id), "list must include the project");
-        return `${p.id} ACTIVE→PAUSED→ARCHIVED`;
+        return `${p.id} ACTIVEâ†’PAUSEDâ†’ARCHIVED`;
       },
     },
     {
@@ -243,7 +306,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         await services.executions.transition(ownerUser, e.id, "SUCCEEDED");
         // terminal state: no further transitions
         await expectThrow(() => services.executions.transition(ownerUser, e.id, "FAILED"), "cannot move");
-        return "QUEUED→RUNNING→SUCCEEDED; further moves rejected";
+        return "QUEUEDâ†’RUNNINGâ†’SUCCEEDED; further moves rejected";
       },
     },
     {
@@ -267,13 +330,13 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
     {
-      name: "orchestration failure marks FAILED with the real error — never success",
+      name: "orchestration failure marks FAILED with the real error â€” never success",
       category: "orchestration",
       fn: async () => {
         const p = await services.projects.create(ownerUser, { name: "phase1-fail" });
         created.projects.push(p.id);
 
-        // A throwaway kernel whose ONLY registered agent genuinely throws —
+        // A throwaway kernel whose ONLY registered agent genuinely throws â€”
         // the shared registry is never polluted by the failure probe.
         const failKernel = new NexusKernel();
         const failServices = await failKernel.boot();
@@ -366,7 +429,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const after = await services.engine.all<NexusEvent>("events");
         assert(after.length === before.length + 2, "append-only: history must grow, never shrink");
         assert(after.some((e) => e.id === e1.id) && after.some((e) => e.id === e2.id), "prior events must remain");
-        return `seq ${e1.seq} → ${e2.seq}`;
+        return `seq ${e1.seq} â†’ ${e2.seq}`;
       },
     },
 
@@ -459,7 +522,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
 
     /* ----------------------------- auth foundation -------------------------- */
     {
-      name: "session lifecycle: issue → validate → logout → invalid",
+      name: "session lifecycle: issue â†’ validate â†’ logout â†’ invalid",
       category: "auth",
       fn: async () => {
         const session = await services.sessions.issue(ownerUser.id);
@@ -471,7 +534,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
     {
-      name: "bootstrap creates OWNER with PBKDF2 hash — no plaintext password persists",
+      name: "bootstrap creates OWNER with PBKDF2 hash â€” no plaintext password persists",
       category: "auth",
       fn: async () => {
         if (!(await auth.hasUsers())) {
@@ -580,7 +643,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
 
-    /* ================= Phase 2 Pass 3 — workspace & sandbox ================= */
+    /* ================= Phase 2 Pass 3 â€” workspace & sandbox ================= */
 
     /* ------------------------------- Workspace ------------------------------ */
     {
@@ -638,7 +701,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
 
     /* ------------------------------- Lifecycle ------------------------------ */
     {
-      name: "P3 lifecycle: CREATING → READY on creation",
+      name: "P3 lifecycle: CREATING â†’ READY on creation",
       category: "p3-lifecycle",
       fn: async () => {
         const projectId = await p3Project();
@@ -648,7 +711,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
     {
-      name: "P3 lifecycle: READY → ACTIVE on activation",
+      name: "P3 lifecycle: READY â†’ ACTIVE on activation",
       category: "p3-lifecycle",
       fn: async () => {
         const projectId = await p3Project();
@@ -659,7 +722,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
     {
-      name: "P3 lifecycle: ACTIVE → CLEANING → DESTROYED via cleanup (audited)",
+      name: "P3 lifecycle: ACTIVE â†’ CLEANING â†’ DESTROYED via cleanup (audited)",
       category: "p3-lifecycle",
       fn: async () => {
         const projectId = await p3Project();
@@ -683,6 +746,105 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const destroyed = await services.workspaces.cleanup(ownerUser, ws.id);
         assert(destroyed.destroyed_at !== null, "destroyed_at must be set");
         await expectThrow(() => services.workspaces.activate(ownerUser, ws.id), "cannot move workspace");
+      },
+    },
+        {
+      name: "P3 cleanup: partial file deletion records FAILED state and retries safely",
+      category: "p3-lifecycle",
+      fn: async () => {
+        const projectId = await p3Project();
+        const ws = await services.workspaces.create(ownerUser, {
+          project_id: projectId,
+          execution_id: "aex_p3_cleanup_partial_failure",
+        });
+        created.workspaces.push(ws.id);
+        await services.workspaces.activate(ownerUser, ws.id);
+
+        await services.workspaces.writeFile(ownerUser, ws.id, "first.txt", "alpha");
+        await services.workspaces.writeFile(ownerUser, ws.id, "second.txt", "beta");
+
+        const originalDel = services.engine.del.bind(services.engine);
+        let fileDeleteAttempts = 0;
+        services.engine.del = async (store, key) => {
+          if (store === "workspace_files") {
+            fileDeleteAttempts++;
+            if (fileDeleteAttempts === 2) {
+              throw new Error("injected workspace file deletion failure");
+            }
+          }
+          return originalDel(store, key);
+        };
+
+        try {
+          await expectThrow(
+            () => services.workspaces.cleanup(ownerUser, ws.id),
+            "injected workspace file deletion failure",
+          );
+        } finally {
+          services.engine.del = originalDel;
+        }
+
+        const failed = await services.engine.get<WorkspaceRecord>("workspaces", ws.id);
+        assert(failed?.status === "FAILED", "partial cleanup must persist FAILED");
+
+        const remaining = await services.engine.byIndex<WorkspaceFileRecord>(
+          "workspace_files",
+          "byWorkspace",
+          ws.id,
+        );
+        assert(remaining.length === 1, "exactly one file should remain after injected failure");
+        assert(failed.file_count === remaining.length, "FAILED file_count must match remaining files");
+        assert(
+          failed.total_bytes === remaining.reduce((total, file) => total + file.size, 0),
+          "FAILED total_bytes must match remaining file sizes",
+        );
+
+        const retried = await services.workspaces.cleanup(ownerUser, ws.id);
+        assert(retried.status === "DESTROYED", "retry must reach DESTROYED");
+
+        const afterRetry = await services.engine.byIndex<WorkspaceFileRecord>(
+          "workspace_files",
+          "byWorkspace",
+          ws.id,
+        );
+        assert(afterRetry.length === 0, "retry must remove all remaining files");
+      },
+    },
+    {
+      name: "P3 cleanup: completion audit failure cannot reverse DESTROYED state",
+      category: "p3-lifecycle",
+      fn: async () => {
+        const projectId = await p3Project();
+        const ws = await services.workspaces.create(ownerUser, {
+          project_id: projectId,
+          execution_id: "aex_p3_cleanup_audit_failure",
+        });
+        created.workspaces.push(ws.id);
+        await services.workspaces.activate(ownerUser, ws.id);
+        await services.workspaces.writeFile(ownerUser, ws.id, "audit-test.txt", "cleanup");
+
+        const originalRecord = services.audit.record.bind(services.audit);
+        services.audit.record = async (input) => {
+          if (
+            input.action === "workspace.cleanup.completed" &&
+            input.resource_id === ws.id
+          ) {
+            throw new Error("injected cleanup completion audit failure");
+          }
+          return originalRecord(input);
+        };
+
+        try {
+          const result = await services.workspaces.cleanup(ownerUser, ws.id);
+          assert(result.status === "DESTROYED", "audit failure must not fail cleanup");
+
+          const persisted = await services.engine.get<WorkspaceRecord>("workspaces", ws.id);
+          assert(persisted?.status === "DESTROYED", "audit failure must not reverse persisted state");
+          assert(persisted.file_count === 0, "destroyed workspace must have zero files");
+          assert(persisted.total_bytes === 0, "destroyed workspace must have zero bytes");
+        } finally {
+          services.audit.record = originalRecord;
+        }
       },
     },
     {
@@ -1022,6 +1184,199 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(wss.length === 1 && wss[0].status === "DESTROYED", "workspace cleaned after exception");
       },
     },
+        {
+      name: "P3 exec: cleanup failure is recorded without changing successful agent outcome",
+      category: "p3-exec",
+      fn: async () => {
+        const projectId = await p3Project();
+        const execId = "aex_p3_exec_cleanup_failure";
+        created.agentExecs.push(execId);
+
+        const originalCleanup = services.workspaces.cleanup.bind(services.workspaces);
+
+        services.workspaces.cleanup = async (
+          ..._args: Parameters<typeof services.workspaces.cleanup>
+        ): Promise<WorkspaceRecord> => {
+          throw new Error("injected agent workspace cleanup failure");
+        };
+
+        let rec: AgentExecutionRecord;
+
+        try {
+          rec = await services.agentExec.run({
+            actor: ownerUser,
+            agentId: "nexus.inspector",
+            operation: "PROJECT_INSPECT" as OperationType,
+            projectId,
+            executionId: execId,
+            requestText: "verify cleanup failure isolation",
+          });
+        } finally {
+          services.workspaces.cleanup = originalCleanup;
+        }
+
+        assert(rec.status === "SUCCEEDED", "cleanup failure must not change agent success");
+        assert(rec.cleanup_status === "FAILED", "cleanup failure must be recorded");
+        assert(
+          rec.cleanup_error?.includes("injected agent workspace cleanup failure"),
+          "cleanup error must be preserved",
+        );
+        assert(!!rec.cleanup_workspace_id, "cleanup workspace id must be recorded");
+
+        const persisted = await services.engine.get<AgentExecutionRecord>(
+          "agent_executions",
+          rec.id,
+        );
+        assert(persisted?.status === "SUCCEEDED", "persisted agent outcome must remain SUCCEEDED");
+        assert(persisted.cleanup_status === "FAILED", "persisted cleanup failure must be visible");
+
+        const retried = await services.workspaces.cleanup(
+          ownerUser,
+          rec.cleanup_workspace_id!,
+        );
+        assert(retried.status === "DESTROYED", "workspace must be cleanable after restoring cleanup");
+      },
+    },
+    {
+      name: "P3 exec: cleanup metadata persistence retries once and preserves agent outcome",
+      category: "p3-exec",
+      fn: async () => {
+        const projectId = await p3Project();
+        const execId = "aex_p3_exec_cleanup_persistence_failure";
+        created.agentExecs.push(execId);
+
+        const originalPut = services.engine.put.bind(services.engine);
+        let cleanupWriteAttempts = 0;
+
+        services.engine.put = async (
+          ...args: Parameters<typeof services.engine.put>
+        ): Promise<void> => {
+          const [store, key, value] = args;
+          const candidate = value as Partial<AgentExecutionRecord> | null;
+
+          if (
+            store === "agent_executions" &&
+            candidate?.cleanup_workspace_id
+          ) {
+            cleanupWriteAttempts++;
+            throw new Error("injected cleanup metadata persistence failure");
+          }
+
+          await originalPut(store, key, value);
+        };
+
+        let rec: AgentExecutionRecord;
+
+        try {
+          rec = await services.agentExec.run({
+            actor: ownerUser,
+            agentId: "nexus.inspector",
+            operation: "PROJECT_INSPECT" as OperationType,
+            projectId,
+            executionId: execId,
+            requestText: "verify cleanup persistence retry isolation",
+          });
+        } finally {
+          services.engine.put = originalPut;
+        }
+
+        assert(rec.status === "SUCCEEDED", "persistence failure must not change agent success");
+        assert(rec.cleanup_status === "SUCCEEDED", "actual workspace cleanup must remain successful");
+        assert(
+          rec.cleanup_persistence_status === "FAILED",
+          "returned record must expose cleanup metadata persistence failure",
+        );
+        assert(
+          rec.cleanup_persistence_error?.includes("after 2 attempts"),
+          "returned record must report both failed attempts",
+        );
+        assert(
+          cleanupWriteAttempts === 2,
+          `expected exactly 2 cleanup metadata writes, got ${cleanupWriteAttempts}`,
+        );
+
+        const persisted = await services.engine.get<AgentExecutionRecord>(
+          "agent_executions",
+          rec.id,
+        );
+
+        assert(persisted?.status === "SUCCEEDED", "stored agent outcome must remain SUCCEEDED");
+        assert(
+          persisted?.cleanup_workspace_id === undefined,
+          "failed metadata writes must not falsely appear persisted",
+        );
+        assert(
+          persisted?.cleanup_persistence_status === undefined,
+          "storage must not claim cleanup metadata persistence succeeded",
+        );
+
+        const workspaces = await services.engine.byIndex<WorkspaceRecord>(
+          "workspaces",
+          "byExecution",
+          execId,
+        );
+        assert(
+          workspaces.length === 1 && workspaces[0].status === "DESTROYED",
+          "workspace cleanup must complete despite metadata persistence failures",
+        );
+      },
+    },
+    {
+      name: "P3 exec: activation failure records failed execution and cleans created workspace",
+      category: "p3-exec",
+      fn: async () => {
+        const projectId = await p3Project();
+        const execId = "aex_p3_exec_activation_failure";
+        created.agentExecs.push(execId);
+
+        const originalActivate = services.workspaces.activate.bind(services.workspaces);
+
+        services.workspaces.activate = async (
+          ..._args: Parameters<typeof services.workspaces.activate>
+        ): Promise<WorkspaceRecord> => {
+          throw new Error("injected workspace activation failure");
+        };
+
+        let rec: AgentExecutionRecord;
+
+        try {
+          rec = await services.agentExec.run({
+            actor: ownerUser,
+            agentId: "nexus.inspector",
+            operation: "PROJECT_INSPECT" as OperationType,
+            projectId,
+            executionId: execId,
+            requestText: "verify activation failure cleanup",
+          });
+        } finally {
+          services.workspaces.activate = originalActivate;
+        }
+
+        assert(rec.status === "FAILED", "activation failure must produce FAILED execution");
+        assert(
+          rec.error?.message?.includes("injected workspace activation failure"),
+          "activation error must be preserved",
+        );
+        assert(rec.cleanup_status === "SUCCEEDED", "created workspace cleanup must succeed");
+        assert(!!rec.cleanup_workspace_id, "cleanup workspace id must be recorded");
+
+        const workspace = await services.engine.get<WorkspaceRecord>(
+          "workspaces",
+          rec.cleanup_workspace_id!,
+        );
+        assert(workspace?.status === "DESTROYED", "workspace must be DESTROYED after activation failure");
+
+        const persisted = await services.engine.get<AgentExecutionRecord>(
+          "agent_executions",
+          rec.id,
+        );
+        assert(persisted?.status === "FAILED", "persisted execution must remain FAILED");
+        assert(
+          persisted.cleanup_status === "SUCCEEDED",
+          "persisted cleanup result must be visible",
+        );
+      },
+    },
     {
       name: "P3 exec: an expired workspace cannot be activated for execution",
       category: "p3-exec",
@@ -1145,7 +1500,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
 
-    /* ============ Phase 3 Pass 3 — CI/CD + Git provider foundation ============ */
+    /* ============ Phase 3 Pass 3 â€” CI/CD + Git provider foundation ============ */
 
     /* --------------------------- Pipeline generation ------------------------- */
     {
@@ -1159,7 +1514,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(cfg.filename === ".github/workflows/nexus-ci.yml", "correct GitHub filename");
         assert(cfg.content.includes("runs-on: ubuntu-latest"), "GitHub job present");
         assert(cfg.content.includes("actions/checkout@v4"), "checkout step present");
-        assert(cfg.digest === "", "digest filled by caller (agent) — generator leaves it empty");
+        assert(cfg.digest === "", "digest filled by caller (agent) â€” generator leaves it empty");
         return `generated ${cfg.filename}`;
       },
     },
@@ -1213,7 +1568,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const plan = buildPlanSafe(det, "github");
         assert(plan.install_step === null, "no invented install step");
         assert(plan.build_step === null, "no invented build step");
-        return "unknown project → no fabricated steps";
+        return "unknown project â†’ no fabricated steps";
       },
     },
 
@@ -1228,7 +1583,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const cfg = new GitHubActionsGenerator().generate(plan, "acme/app");
         const res = new PipelineValidator().validate(cfg, plan);
         assert(res.verdict === "VALID", `expected VALID, got ${res.verdict}: ${JSON.stringify(res.findings)}`);
-        return "valid YAML → VALID";
+        return "valid YAML â†’ VALID";
       },
     },
     {
@@ -1241,7 +1596,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const cfg = new GitLabCIGenerator().generate(plan, "acme/app");
         const res = new PipelineValidator().validate(cfg, plan);
         assert(res.verdict === "VALID", `expected VALID, got ${res.verdict}: ${JSON.stringify(res.findings)}`);
-        return "valid GitLab YAML → VALID";
+        return "valid GitLab YAML â†’ VALID";
       },
     },
     {
@@ -1264,7 +1619,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const reader = memReader({ "package.json": JSON.stringify({ name: "n", scripts: { build: "tsc", test: "jest" } }) });
         const det = await new ProjectDetector().detect(reader);
         const plan = buildPlanSafe(det, "github");
-        // drop the test step → required 'test' stage missing
+        // drop the test step â†’ required 'test' stage missing
         const broken = { ...plan, test_step: null, steps: plan.steps.filter((s) => s.type !== "test") };
         const cfg = new GitHubActionsGenerator().generate(broken, "acme/app");
         const res = new PipelineValidator().validate(cfg, broken);
@@ -1365,7 +1720,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const gh = services.cicd.github; // not connected in this runtime
         await expectThrow(() => gh.listBranches("acme", "app"), "BLOCKED");
         await expectThrow(() => gh.getRepository("acme", "app"), "BLOCKED");
-        return "unconnected GitHub → BLOCKED";
+        return "unconnected GitHub â†’ BLOCKED";
       },
     },
     {
@@ -1375,11 +1730,11 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const gl = services.cicd.gitlab;
         await expectThrow(() => gl.listBranches("acme", "app"), "BLOCKED");
         await expectThrow(() => gl.createCommit("acme", "app", "main", [], "m"), "BLOCKED");
-        return "GitLab remote → BLOCKED";
+        return "GitLab remote â†’ BLOCKED";
       },
     },
     {
-      name: "Pass3: no fabricated remote repository state (static ≠ remote)",
+      name: "Pass3: no fabricated remote repository state (static â‰  remote)",
       category: "pass3-provider",
       fn: async () => {
         assert(services.cicd.github.kind === "remote", "GitHub adapter is remote-kind");
@@ -1428,7 +1783,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
 
     /* ----------------------------- Pipeline state ---------------------------- */
     {
-      name: "Pass3: CI run QUEUED→RUNNING→SUCCEEDED with legal transitions",
+      name: "Pass3: CI run QUEUEDâ†’RUNNINGâ†’SUCCEEDED with legal transitions",
       category: "pass3-state",
       fn: async () => {
         const p = await services.projects.create(ownerUser, { name: "pass3-ci-ok" });
@@ -1442,9 +1797,9 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         // A remote-kind provider that is not connected cannot truly start; use
         // the transition engine directly to prove the state machine.
         const running = await services.cicd.engine.transitionRun(run, "RUNNING", ctx, null);
-        assert(running.status === "RUNNING", "QUEUED→RUNNING legal");
+        assert(running.status === "RUNNING", "QUEUEDâ†’RUNNING legal");
         const done = await services.cicd.engine.transitionRun(running, "SUCCEEDED", ctx, null);
-        assert(done.status === "SUCCEEDED", "RUNNING→SUCCEEDED legal");
+        assert(done.status === "SUCCEEDED", "RUNNINGâ†’SUCCEEDED legal");
         return "legal CI transitions";
       },
     },
@@ -1463,7 +1818,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         await services.cicd.engine.transitionRun(run, "FAILED", ctx, "build exited 1");
         assert(run.status === "FAILED", "FAILED recorded");
         assert(run.error?.message.includes("build exited 1"), "real error preserved");
-        return "failure → FAILED";
+        return "failure â†’ FAILED";
       },
     },
     {
@@ -1479,19 +1834,19 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         created.ciRuns.push(run.id);
         const sp = new StaticGitProvider("github");
         const after = await services.cicd.engine.startRun(run, ctx, sp);
-        assert(after.status === "BLOCKED", "static provider cannot execute a real run → BLOCKED");
+        assert(after.status === "BLOCKED", "static provider cannot execute a real run â†’ BLOCKED");
         assert(after.blocked_reason !== null, "real blocked reason recorded");
-        return "unavailable provider → BLOCKED";
+        return "unavailable provider â†’ BLOCKED";
       },
     },
     {
-      name: "Pass3: illegal CI transitions are rejected (FAILED→SUCCEEDED, CANCELLED→RUNNING)",
+      name: "Pass3: illegal CI transitions are rejected (FAILEDâ†’SUCCEEDED, CANCELLEDâ†’RUNNING)",
       category: "pass3-state",
       fn: async () => {
-        assert(!isLegalCiTransition("FAILED", "SUCCEEDED"), "FAILED→SUCCEEDED illegal");
-        assert(!isLegalCiTransition("CANCELLED", "RUNNING"), "CANCELLED→RUNNING illegal");
-        assert(!isLegalCiTransition("SUCCEEDED", "RUNNING"), "SUCCEEDED→RUNNING illegal");
-        assert(isLegalCiTransition("QUEUED", "RUNNING"), "QUEUED→RUNNING legal");
+        assert(!isLegalCiTransition("FAILED", "SUCCEEDED"), "FAILEDâ†’SUCCEEDED illegal");
+        assert(!isLegalCiTransition("CANCELLED", "RUNNING"), "CANCELLEDâ†’RUNNING illegal");
+        assert(!isLegalCiTransition("SUCCEEDED", "RUNNING"), "SUCCEEDEDâ†’RUNNING illegal");
+        assert(isLegalCiTransition("QUEUED", "RUNNING"), "QUEUEDâ†’RUNNING legal");
         const p = await services.projects.create(ownerUser, { name: "pass3-ci-illegal" });
         created.projects.push(p.id);
         const e = await services.executions.createQueued(ownerUser, p.id, "ci illegal");
@@ -1523,7 +1878,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         created.ciRuns.push(second.run.id);
         assert(second.created && second.run.id !== first.run.id, "new attempt is a distinct run");
         assert(second.run.attempt === 2, "attempt incremented");
-        return "retry → separate attempt";
+        return "retry â†’ separate attempt";
       },
     },
 
@@ -1564,7 +1919,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       fn: async () => {
         // The GitProvider interface has no credential parameters; GitHubService
         // keeps the token private and exposes only a masked hint.
-        const hint = services.github.hint(); // not connected → null
+        const hint = services.github.hint(); // not connected â†’ null
         assert(hint === null, "no token connected, no hint leaked");
         assert(services.github.state().connected === false, "not connected");
         return "no credentials in context";
@@ -1617,7 +1972,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(c1.content === c2.content, "generation is deterministic");
         const d1 = await services.artifacts.register(ownerUser, created.executions[0] ?? "exec_det", { kind: "PIPELINE_CONFIG", name: "a.yml", content: c1.content });
         const d2 = await services.artifacts.register(ownerUser, created.executions[0] ?? "exec_det", { kind: "PIPELINE_CONFIG", name: "b.yml", content: c2.content });
-        assert(d1.digest === d2.digest, "identical content → identical digest");
+        assert(d1.digest === d2.digest, "identical content â†’ identical digest");
         return "deterministic digests";
       },
     },
@@ -1662,7 +2017,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(arts.some((a) => a.kind === "CHANGE_REQUEST"), "CHANGE_REQUEST artifact registered");
         const audit = await services.audit.list(100);
         assert(audit.some((a) => a.action === "change_request.created"), "CR creation audited");
-        // idempotency: same source branch → same CR
+        // idempotency: same source branch â†’ same CR
         const again = await services.cicd.engine.createChangeRequest(ctx, sp, "acme/app", "nexus/devops/cr", "main", "sha1", "Add CI", "body");
         assert(!again.created && again.cr.id === cr.id, "duplicate CR is idempotent");
         return "CR audited + idempotent";
@@ -1715,7 +2070,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
     },
     {
       category: "eng-workspace",
-      name: "engws: execution runs real stages — security/SBOM pass, build/test BLOCKED, never faked PASSED",
+      name: "engws: execution runs real stages â€” security/SBOM pass, build/test BLOCKED, never faked PASSED",
       fn: async () => {
         const p = await services.projects.create(ownerUser, { name: "engws-exec" });
         created.projects.push(p.id);
@@ -1754,7 +2109,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         const execEvents = events.filter((e) => e.execution_id === res.execution.id);
         assert(execEvents.length > 0, "execution events emitted");
         for (let i = 1; i < events.length; i++) assert(events[i].seq > events[i - 1].seq, "event sequence strictly increasing");
-        return `${arts.length} artifacts · ${execEvents.length} events`;
+        return `${arts.length} artifacts Â· ${execEvents.length} events`;
       },
     },
     {
@@ -1789,7 +2144,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
       },
     },
 
-    /* ----------------- Phase 3 Pass 5 — runtime bridge & smoke tests ---------------- */
+    /* ----------------- Phase 3 Pass 5 â€” runtime bridge & smoke tests ---------------- */
     {
       category: "runtime-bridge",
       name: "rt: executable resolution is platform-aware (Windows vs POSIX), never hardcoded to one OS",
@@ -1799,7 +2154,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(resolveExecutable("win32", "npx") === "npx.cmd", "windows npx.cmd");
         assert(resolveExecutable("linux", "docker") === "docker", "linux docker");
         assert(resolveExecutable("darwin", "npx") === "npx", "macos npx");
-        return "win32→.exe/.cmd, posix→bare names";
+        return "win32â†’.exe/.cmd, posixâ†’bare names";
       },
     },
     {
@@ -1894,7 +2249,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
     },
     {
       category: "runtime-bridge",
-      name: "rt: quality gate FAILED on any FAIL, BLOCKED on any BLOCKED — never silently PASS",
+      name: "rt: quality gate FAILED on any FAIL, BLOCKED on any BLOCKED â€” never silently PASS",
       fn: async () => {
         const qg = new QualityGateService({ events: services.events, audit: services.audit });
         const mk = (over: Partial<Record<GateStage, GateEvidence>>) => {
@@ -1907,7 +2262,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
         assert(failed.blocking_stages.some((b) => b.stage === "SMOKE" && b.status === "FAILED"), "SMOKE recorded as blocking");
         const blocked = await qg.evaluate("rt-gate-block", mk({ DOCKER: { status: "BLOCKED", reason: "no daemon" } }));
         assert(blocked.verdict === "BLOCKED", `BLOCKED stage must yield BLOCKED (never VERIFIED), got ${blocked.verdict}`);
-        return "FAIL→FAILED, BLOCKED→BLOCKED";
+        return "FAILâ†’FAILED, BLOCKEDâ†’BLOCKED";
       },
     },
     {
@@ -1950,7 +2305,7 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
     }
   }
 
-  // Scratch cleanup (best effort — never touches operator data).
+  // Scratch cleanup (best effort â€” never touches operator data).
   for (const id of created.executions) {
     await services.engine.del("executions", id).catch(() => undefined);
   }
@@ -1960,13 +2315,13 @@ export async function runPhase1Suite(): Promise<SuiteReport> {
   for (const id of created.users) {
     await services.engine.del("users", id).catch(() => undefined);
   }
-  // Pass 3 — remove scratch workspaces and their files.
+  // Pass 3 â€” remove scratch workspaces and their files.
   for (const id of created.workspaces) {
     const files = await services.engine.byIndex<WorkspaceFileRecord>("workspace_files", "byWorkspace", id).catch(() => [] as WorkspaceFileRecord[]);
     for (const f of files) await services.engine.del("workspace_files", f.id).catch(() => undefined);
     await services.engine.del("workspaces", id).catch(() => undefined);
   }
-  // Pass 3 — remove scratch agent executions and any workspaces bound to them.
+  // Pass 3 â€” remove scratch agent executions and any workspaces bound to them.
   for (const id of created.agentExecs) {
     const runs = await services.engine.byIndex<AgentExecutionRecord>("agent_executions", "byExecution", id).catch(() => [] as AgentExecutionRecord[]);
     for (const r of runs) await services.engine.del("agent_executions", r.id).catch(() => undefined);

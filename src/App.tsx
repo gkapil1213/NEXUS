@@ -1,5 +1,5 @@
 /**
- * NEXUS Phase 1 — application shell.
+ * NEXUS Phase 1 â€” application shell.
  * Opens with the real kernel boot sequence; gates on an authenticated
  * identity (first run initializes the platform OWNER); routes between the
  * five control-plane areas. Responsive: sidebar on desktop, bottom bar on
@@ -8,7 +8,7 @@
 
 import { lazy, Suspense, useState } from "react";
 import { NexusProvider, useNexus, type RouteName } from "./state";
-import { CONFIG } from "./core/config";
+
 import { Badge, Button, Field, Icon, TextInput, cx, type IconName } from "./ui";
 const DashboardScreen = lazy(() => import("./screens/Dashboard").then((m) => ({ default: m.DashboardScreen })));
 const EngineeringWorkspaceScreen = lazy(() => import("./screens/EngineeringWorkspace").then((m) => ({ default: m.EngineeringWorkspaceScreen })));
@@ -17,6 +17,7 @@ const ExecutionsScreen = lazy(() => import("./screens/Executions").then((m) => (
 const AuditScreen = lazy(() => import("./screens/Audit").then((m) => ({ default: m.AuditScreen })));
 const ControlPlaneScreen = lazy(() => import("./screens/ControlPlane").then((m) => ({ default: m.ControlPlaneScreen })));
 
+const GitHubScreen = lazy(() => import("./screens/GitHub").then((m) => ({ default: m.GitHubScreen })));
 const NAV: { name: RouteName; label: string; icon: IconName }[] = [
   { name: "dashboard", label: "Dashboard", icon: "grid" },
   { name: "workspace", label: "Workspace", icon: "bolt" },
@@ -24,6 +25,8 @@ const NAV: { name: RouteName; label: string; icon: IconName }[] = [
   { name: "executions", label: "Executions", icon: "play" },
   { name: "audit", label: "Audit", icon: "scroll" },
   { name: "control", label: "Control Plane", icon: "terminal" },
+  { name: "github", label: "GitHub", icon: "github" },
+
 ];
 
 /* -------------------------------- boot screen ------------------------------ */
@@ -71,7 +74,7 @@ function BootScreen() {
 /* ------------------------------ identity gate ------------------------------ */
 
 function IdentityGate() {
-  const { initializing, bootstrap, login, toasts } = useNexus();
+  const { initializing, bootstrap, login, toasts, config } = useNexus();
   const [mode, setMode] = useState<"bootstrap" | "login">("login");
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
@@ -112,7 +115,7 @@ function IdentityGate() {
             <Icon name="key" size={15} className="mt-0.5 shrink-0 text-gold" />
             <p className="text-xs leading-relaxed text-mut">
               <span className="font-medium text-gold">First boot.</span> No identities exist in the database. Initialize the
-              platform operator — it becomes the <span className="text-fg">OWNER</span> and is recorded in the audit trail.
+              platform operator â€” it becomes the <span className="text-fg">OWNER</span> and is recorded in the audit trail.
               Credentials are PBKDF2-hashed; plaintext never persists.
             </p>
           </div>
@@ -145,14 +148,14 @@ function IdentityGate() {
             <Field label="Email">
               <TextInput type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="operator@nexus.local" autoComplete="email" required />
             </Field>
-            <Field label="Password" hint={actualMode === "bootstrap" ? "min 8 chars, letters + digits — hashed with PBKDF2 before storage" : undefined}>
+            <Field label="Password" hint={actualMode === "bootstrap" ? "min 8 chars, letters + digits â€” hashed with PBKDF2 before storage" : undefined}>
               <TextInput type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete={actualMode === "bootstrap" ? "new-password" : "current-password"} required />
             </Field>
             <Button type="submit" loading={busy} className="w-full" icon={actualMode === "bootstrap" ? "key" : "lock"}>
               {actualMode === "bootstrap" ? "Initialize platform identity" : "Authenticate"}
             </Button>
             <p className="text-center font-mono text-[10px] text-dim">
-              sessions expire after {Math.round(CONFIG.sessionTtlMs / 3_600_000)}h · every authentication event is audited
+              sessions expire after {config ? Math.round(config.sessionTtlMs / 3_600_000) : 0}h Â· every authentication event is audited
             </p>
           </form>
         </div>
@@ -164,7 +167,7 @@ function IdentityGate() {
 /* ---------------------------------- shell ---------------------------------- */
 
 function Shell() {
-  const { user, route, navigate, logout, liveEvents } = useNexus();
+  const { user, route, navigate, logout, liveEvents, config } = useNexus();
   const latest = liveEvents[0];
 
   return (
@@ -229,8 +232,8 @@ function Shell() {
                   {latest.type} <span className="text-dim/60">#{latest.seq}</span>
                 </span>
               ) : null}
-              <Badge tone={CONFIG.env === "PRODUCTION" ? "flame" : CONFIG.env === "STAGING" ? "gold" : "sky"}>{CONFIG.env}</Badge>
-              <Badge tone="mut">v{CONFIG.version}</Badge>
+              <Badge tone={config?.env === "PRODUCTION" ? "flame" : config?.env === "STAGING" ? "gold" : "sky"}>{config?.env ?? ""}</Badge>
+              <Badge tone="mut">v{config?.version ?? ""}</Badge>
               <button onClick={() => void logout()} className="rounded-md border border-edge p-1.5 text-dim transition-colors hover:border-flame/40 hover:text-flame md:hidden" title="Sign out">
                 <Icon name="logout" size={14} />
               </button>
@@ -253,15 +256,16 @@ function Shell() {
               {route === "executions" ? <ExecutionsScreen /> : null}
               {route === "audit" ? <AuditScreen /> : null}
               {route === "control" ? <ControlPlaneScreen /> : null}
+              {route === "github" ? <GitHubScreen /> : null}
             </div>
           </Suspense>
         </main>
 
         <footer className="border-t border-edge/50 px-4 py-3 lg:px-8">
           <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-4 gap-y-1 font-mono text-[10px] text-dim">
-            <span>NEXUS · AI engineering control platform</span>
+            <span>NEXUS Â· AI engineering control platform</span>
             <span>phase 1 production foundation</span>
-            <span className="ml-auto">RBAC-enforced · audit-logged · secrets redacted</span>
+            <span className="ml-auto">RBAC-enforced Â· audit-logged Â· secrets redacted</span>
           </div>
         </footer>
       </div>

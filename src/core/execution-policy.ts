@@ -66,6 +66,44 @@ export function specFor(operation: OperationType): OperationSpec | null {
   return OPERATION_SPECS[operation] ?? null;
 }
 
+const RISK_RANK: Record<RiskLevel, number> = {
+  LOW: 0,
+  MEDIUM: 1,
+  HIGH: 2,
+  CRITICAL: 3,
+};
+
+const VALID_RISK_LEVELS = new Set<string>(Object.keys(RISK_RANK));
+
+/**
+ * Enforces the operation's canonical minimum risk.
+ * Callers may raise risk but can never lower it.
+ */
+export function resolveEffectiveRisk(
+  operation: OperationType,
+  requestedRisk?: RiskLevel,
+): RiskLevel {
+  const spec = specFor(operation);
+
+  if (!spec) {
+    throw new Error(`unsupported operation '${operation}'`);
+  }
+
+  if (
+    requestedRisk !== undefined &&
+    !VALID_RISK_LEVELS.has(requestedRisk)
+  ) {
+    throw new Error(`invalid requested risk level '${String(requestedRisk)}'`);
+  }
+
+  if (requestedRisk === undefined) {
+    return spec.risk;
+  }
+
+  return RISK_RANK[requestedRisk] > RISK_RANK[spec.risk]
+    ? requestedRisk
+    : spec.risk;
+}
 /* ------------------------------ AgentPolicyEngine -------------------------- */
 
 /**
@@ -169,7 +207,18 @@ export class ExecutionPolicyEngine {
     if (!reqPerms.allowed) return deny(reqPerms.reason);
 
     // 6. Risk routing.
-    const risk: RiskLevel = req.riskLevel ?? spec.risk;
+    let risk: RiskLevel;
+    try {
+      risk = resolveEffectiveRisk(req.operation, req.riskLevel);
+    } catch (error) {
+      const reason = (error as Error).message;
+      checks.push({
+        name: "risk_routing",
+        passed: false,
+        detail: reason,
+      });
+      return deny(reason);
+    }
     checks.push({ name: "risk_routing", passed: true, detail: `risk=${risk}` });
     switch (risk) {
       case "LOW":
@@ -242,7 +291,14 @@ export class AgentExecutionService {
 
     const decision = this.svc.execPolicy.evaluate(req);
     const spec = specFor(operation);
-    const risk: RiskLevel = req.riskLevel ?? spec?.risk ?? "LOW";
+    let risk: RiskLevel;
+    try {
+      risk = resolveEffectiveRisk(operation, req.riskLevel);
+    } catch {
+      // Invalid runtime values are denied by policy evaluation.
+      // Keep the persisted record schema-valid using canonical risk.
+      risk = spec?.risk ?? "LOW";
+    }
 
     // Non-ALLOWED decisions never execute the agent.
     if (decision.verdict !== "ALLOWED") {
@@ -321,6 +377,7 @@ export class AgentExecutionService {
       } = {};
       if (this.workspaces) {
         const ws = await this.workspaces.create(req.actor, { project_id: project.id, execution_id: executionId });
+        workspaceId = ws.id;
         const active = await this.workspaces.activate(req.actor, ws.id);
         workspaceId = active.id;
         wsFields.workspace_id = active.id;
@@ -353,15 +410,27 @@ export class AgentExecutionService {
         error,
       });
       await this.svc.engine.put("agent_executions", rec.id, rec);
-      await this.audit("agent.execution.failed", req, "ALLOWED", error.message, rec.id);
-      await this.svc.events.emit({ type: "agent.failed", source: agent.definition.id, execution_id: executionId, payload: { code: error.code } });
-      // Best-effort cleanup of a partially created workspace (idempotent;
-      // failures are recorded by the workspace service, never silenced).
+
+      // Cleanup recording must not depend on telemetry delivery.
       if (this.workspaces && workspaceId) {
-        await this.workspaces.cleanup(req.actor, workspaceId).catch(() => undefined);
+        await this.recordWorkspaceCleanup(req, workspaceId, rec);
+      }
+
+      try {
+        await this.audit("agent.execution.failed", req, "ALLOWED", error.message, rec.id);
+      } catch {
+        // Preserve the preparation failure.
+      }
+
+      try {
+        await this.svc.events.emit({ type: "agent.failed", source: agent.definition.id, execution_id: executionId, payload: { code: error.code } });
+      } catch {
+        // Event delivery is independent of execution outcome.
       }
       return rec;
     }
+
+    let executionRecord: AgentExecutionRecord | null = null;
 
     try {
       const outcome = await agent.execute(ctx);
@@ -381,8 +450,10 @@ export class AgentExecutionService {
           error: outcome.error,
         });
         await this.svc.engine.put("agent_executions", rec.id, rec);
+        executionRecord = rec;
         await this.audit("agent.execution.failed", req, "ALLOWED", outcome.summary, rec.id);
         await this.svc.events.emit({ type: "agent.failed", source: agent.definition.id, execution_id: executionId, payload: { code: outcome.error.code } });
+        executionRecord = rec;
         return rec;
       }
 
@@ -401,10 +472,17 @@ export class AgentExecutionService {
         error: null,
       });
       await this.svc.engine.put("agent_executions", rec.id, rec);
+      executionRecord = rec;
       await this.audit("agent.execution.completed", req, "ALLOWED", outcome.summary, rec.id);
       await this.svc.events.emit({ type: "agent.completed", source: agent.definition.id, execution_id: executionId, payload: { evidence: outcome.evidence.length, artifacts: outcome.artifacts.length } });
+      executionRecord = rec;
       return rec;
     } catch (e) {
+      // Telemetry failures must not rewrite an already recorded agent outcome.
+      if (executionRecord) {
+        return executionRecord;
+      }
+
       // A thrown agent is a FAILED execution — the real error is preserved.
       const error = toSystemError(e, "AGENT_EXECUTION_FAILED");
       const rec = this.persist({
@@ -422,18 +500,80 @@ export class AgentExecutionService {
         error,
       });
       await this.svc.engine.put("agent_executions", rec.id, rec);
-      await this.audit("agent.execution.failed", req, "ALLOWED", error.message, rec.id);
-      await this.svc.events.emit({ type: "agent.failed", source: agent.definition.id, execution_id: executionId, payload: { code: error.code } });
+      executionRecord = rec;
+
+      try {
+        await this.audit("agent.execution.failed", req, "ALLOWED", error.message, rec.id);
+      } catch {
+        // Preserve the recorded agent failure.
+      }
+
+      try {
+        await this.svc.events.emit({ type: "agent.failed", source: agent.definition.id, execution_id: executionId, payload: { code: error.code } });
+      } catch {
+        // Event delivery must not replace the agent failure.
+      }
+
       return rec;
     } finally {
-      // Pass 3 — cleanup on success, failure and exception. Cleanup is
-      // idempotent; an honest cleanup failure is recorded by the workspace
-      // service (workspace.cleanup.failed), so the rethrow is swallowed here
-      // without ever hiding the failure.
-      if (this.workspaces && workspaceId) {
-        await this.workspaces.cleanup(req.actor, workspaceId).catch(() => undefined);
+      // Cleanup observability is independent of the agent outcome.
+      if (this.workspaces && workspaceId && executionRecord) {
+        await this.recordWorkspaceCleanup(req, workspaceId, executionRecord);
       }
     }
+  }
+
+  private async recordWorkspaceCleanup(
+    req: AgentExecutionRequest,
+    workspaceId: string,
+    record: AgentExecutionRecord,
+  ): Promise<void> {
+    record.cleanup_workspace_id = workspaceId;
+
+    try {
+      if (!this.workspaces) {
+        throw new Error("workspace service unavailable");
+      }
+
+      await this.workspaces.cleanup(req.actor, workspaceId);
+      record.cleanup_status = "SUCCEEDED";
+      record.cleanup_error = null;
+    } catch (error) {
+      record.cleanup_status = "FAILED";
+      record.cleanup_error =
+        error instanceof Error ? error.message : String(error);
+    }
+
+    record.cleanup_completed_at = Date.now();
+
+    // Same-key engine writes are idempotent. Retry once without changing
+    // the agent's actual execution outcome.
+    let firstError: string | null = null;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      record.cleanup_persistence_status = "PERSISTED";
+      record.cleanup_persistence_error = null;
+
+      try {
+        await this.svc.engine.put("agent_executions", record.id, record);
+        return;
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : String(error);
+
+        if (firstError === null) {
+          firstError = message;
+        }
+
+        record.cleanup_persistence_status = "FAILED";
+        record.cleanup_persistence_error = message;
+      }
+    }
+
+    // This failure is observable in memory, but cannot be durably recorded
+    // while both writes to the same unavailable storage are failing.
+    record.cleanup_persistence_error =
+      `Cleanup metadata persistence failed after 2 attempts. First error: ${firstError}. Last error: ${record.cleanup_persistence_error}`;
   }
 
   private persist(partial: Omit<AgentExecutionRecord, "id">): AgentExecutionRecord {
@@ -466,7 +606,13 @@ export class AgentExecutionService {
         project: req.projectId ?? null,
         execution: req.executionId ?? null,
         decision,
-        risk: req.riskLevel ?? specFor(req.operation)?.risk ?? null,
+        risk: (() => {
+          try {
+            return resolveEffectiveRisk(req.operation, req.riskLevel);
+          } catch {
+            return specFor(req.operation)?.risk ?? null;
+          }
+        })(),
         reason,
       },
     });

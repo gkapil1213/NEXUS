@@ -16,10 +16,20 @@ import { Err } from "../core/errors";
 import { sendError } from "./errors";
 import { requireSession } from "./auth-middleware";
 import { createRecoveryRouter } from "../api/recovery/routes";
+import { createGitHubRouter } from "../api/github/routes";
 import { createAuthRouter } from "../api/auth/routes";
 import { createProjectsRouter, createExecutionsRouter } from "../api/projects/routes";
 import { createAwsEcsIdentityRouter } from "../api/aws/ecs-identity-routes";
+import { createAgentsRouter } from "../api/agents/routes";
+import { createAuditRouter } from "../api/audit/routes";
+import { createEventsRouter } from "../api/events/routes";
+import { createControlRouter } from "../api/control/routes";
+import { createEngineeringRouter } from "../api/engineering/routes";
+import { createCapabilitiesRouter } from "../api/capabilities/routes";
+import { createConfigRouter } from "../api/config/routes";
+import { createExecutionsExtrasRouter, createProjectSubmitRouter } from "../api/executions/routes";
 import type { KernelServices } from "../core/kernel";
+import type { HealthReport } from "../core/types";
 import type { IdempotencyBackend } from "./idempotency";
 import { RateLimiter, type RateLimitOptions, type RateLimitBucket } from "./rate-limit";
 import { emitAccessLog } from "./logging";
@@ -34,8 +44,28 @@ const REQUEST_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 
+export interface AppBootstrapSnapshot {
+  boot: {
+    status: "booting" | "ready" | "failed";
+    steps: Array<{
+      id: string;
+      label: string;
+      status: "pending" | "running" | "ok" | "fail";
+    }>;
+  };
+  config: {
+    env: "DEVELOPMENT" | "STAGING" | "PRODUCTION";
+    version: string;
+    build: string;
+    sessionTtlMs: number;
+  };
+}
 export interface HttpAppDeps {
   services: KernelServices;
+  /** Server-owned health probe; never exposed to browser code. */
+  kernelHealth?: () => Promise<HealthReport>;
+  /** Phase 315: server-owned safe config view (no secrets). */
+  configView?: () => unknown;
   idempotency: IdempotencyBackend;
   /** Optional. Defaults to enabled with permissive single-process limits. */
   rateLimit?: RateLimitOptions;
@@ -43,6 +73,8 @@ export interface HttpAppDeps {
   accessLog?: boolean;
   /** Optional. Per-request deadline in ms. Default 30000. */
   requestTimeoutMs?: number;
+  /** Minimal public frontend metadata; supplied only by the production server. */
+  appBootstrap?: AppBootstrapSnapshot;
 }
 
 export function createHttpApp(deps: HttpAppDeps): Application {
@@ -80,7 +112,7 @@ export function createHttpApp(deps: HttpAppDeps): Application {
         // Phase 285: log only the pathname; never log the query string.
         // Query strings can carry credentials (?token=..., ?api_key=...).
         // req.path is Express's pathname (no query string). If req.path is
-        // unavailable, fall back to "/" — never req.url or req.originalUrl,
+        // unavailable, fall back to "/" ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â never req.url or req.originalUrl,
         // both of which include the query string.
         const rawPath = typeof req.path === "string" ? req.path : "";
         const path = rawPath.startsWith("/") ? rawPath : "/" + rawPath;
@@ -150,6 +182,36 @@ export function createHttpApp(deps: HttpAppDeps): Application {
   app.get("/health/live", (req: any, res) => {
     res.json({ requestId: req.requestId, data: { ok: true, kind: "live" } });
   });
+
+  // Public, minimal frontend bootstrap metadata. This route is mounted only
+  // when the production entrypoint supplies a completed boot snapshot.
+  if (deps.appBootstrap) {
+    app.get("/api/app/bootstrap", (req: any, res) => {
+      const requestId = req.requestId ?? "req_unknown";
+      const decision = limiter.check(
+        String(req.ip ?? req.socket.remoteAddress ?? "unknown"),
+        "read",
+      );
+
+      if (!decision.allowed) {
+        res.setHeader("Retry-After", String(decision.retryAfterSec));
+        sendError(
+          res,
+          requestId,
+          Err.denied("RATE_LIMITED", "request rate exceeded"),
+        );
+        return;
+      }
+
+      res.json({
+        requestId,
+        data: {
+          boot: deps.appBootstrap!.boot,
+          config: deps.appBootstrap!.config,
+        },
+      });
+    });
+  }
 
   // --- 8. Readiness (dependency-level). Read-only; no provider calls,
   //        no lease acquisition, no recovery state mutation. ---
@@ -291,6 +353,8 @@ export function createHttpApp(deps: HttpAppDeps): Application {
   app.use("/api/executions", protectedApiMw);
   app.use("/api/projects", createProjectsRouter(deps.services));
   app.use("/api/executions", createExecutionsRouter(deps.services));
+  app.use("/api/agents", protectedApiMw);
+  app.use("/api/agents", createAgentsRouter(deps.services));
   app.use("/api/aws/ecs", protectedApiMw);
   app.use("/api/aws/ecs", createAwsEcsIdentityRouter(deps.services));
   app.use("/api/recovery", (req: any, res, next) => {
@@ -320,7 +384,23 @@ export function createHttpApp(deps: HttpAppDeps): Application {
   });
 
   app.use("/api/recovery", createRecoveryRouter(deps));
-  app.use("/api/diagnostics", (req: any, res, next) => {
+  app.use("/api/github", protectedApiMw);
+  app.use("/api/github", createGitHubRouter({ services: deps.services }));
+  app.use("/api/config", createConfigRouter());
+app.use("/api/audit", protectedApiMw);
+app.use("/api/audit", createAuditRouter(deps.services));
+app.use("/api/events", protectedApiMw);
+app.use("/api/events", createEventsRouter(deps.services));
+app.use("/api/control", protectedApiMw);
+app.use("/api/control", createControlRouter({ services: deps.services, kernelHealth: deps.kernelHealth, configView: deps.configView }));
+app.use("/api/executions", createExecutionsExtrasRouter(deps.services));
+app.use("/api/engineering", protectedApiMw);
+app.use("/api/engineering", createEngineeringRouter(deps.services));
+app.use("/api/capabilities", protectedApiMw);
+app.use("/api/capabilities", createCapabilitiesRouter(deps.services));
+app.use("/api/projects", createProjectSubmitRouter(deps.services));
+
+app.use("/api/diagnostics", (req: any, res, next) => {
     sessionMw(req, res, (err?: unknown) => {
       if (err) {
         const ip = String(req.ip ?? req.socket?.remoteAddress ?? "unknown");

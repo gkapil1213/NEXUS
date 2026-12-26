@@ -1,12 +1,13 @@
 /**
- * NEXUS Phase 1 — application state.
- * Boots the real kernel, manages the authenticated session and provides
- * routing + toasts. No business logic lives here.
+ * NEXUS Phase 1 Ã¢â‚¬â€ application state.
+ * Boots the existing kernel for legacy screens while authentication is
+ * performed through the backend HTTP API.
  */
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { createAuthApi, NexusKernel, type AuthApi, type KernelServices } from "./core/kernel";
-import { CONFIG } from "./core/config";
+import type { NexusKernel, KernelServices } from "./core/kernel";
+import { browserApiRequest, browserAuthApi, BrowserApiError } from "./client/auth-api";
+import type { PublicConfigDto } from "./client/contracts";
 import type { BootStep, NexusEvent, PublicUser } from "./core/types";
 
 export type RouteName = "dashboard" | "workspace" | "projects" | "executions" | "audit" | "github" | "control";
@@ -23,16 +24,17 @@ interface NexusState {
   bootSteps: BootStep[];
   bootError: string | null;
   retryBoot: () => void;
+  config: PublicConfigDto | null;
 
   kernel: NexusKernel | null;
   services: KernelServices | null;
-  auth: AuthApi | null;
 
   user: PublicUser | null;
-  initializing: boolean; // no users exist yet
+  initializing: boolean;
   login: (email: string, password: string) => Promise<void>;
   bootstrap: (email: string, name: string, password: string) => Promise<void>;
   logout: () => Promise<void>;
+  apiRequest: <T>(path: string, options?: RequestInit) => Promise<T>;
 
   route: RouteName;
   navigate: (r: RouteName) => void;
@@ -58,10 +60,10 @@ export function NexusProvider({ children }: { children: ReactNode }) {
   const [booting, setBooting] = useState(true);
   const [bootSteps, setBootSteps] = useState<BootStep[]>([]);
   const [bootError, setBootError] = useState<string | null>(null);
+  const [config, setConfig] = useState<PublicConfigDto | null>(null);
 
   const [kernel, setKernel] = useState<NexusKernel | null>(null);
   const [services, setServices] = useState<KernelServices | null>(null);
-  const [auth, setAuth] = useState<AuthApi | null>(null);
 
   const [user, setUser] = useState<PublicUser | null>(null);
   const [initializing, setInitializing] = useState(false);
@@ -82,37 +84,53 @@ export function NexusProvider({ children }: { children: ReactNode }) {
   const runBoot = useCallback(async () => {
     setBooting(true);
     setBootError(null);
-    const k = new NexusKernel();
-    // Animate the real boot steps.
-    const mirror = () => setBootSteps(k.steps.map((s) => ({ ...s })));
-    mirror();
-    const iv = window.setInterval(mirror, 90);
-    try {
-      const svc = await k.boot();
-      mirror();
-      setKernel(k);
-      setServices(svc);
-      const authApi = createAuthApi(svc);
-      setAuth(authApi);
-      setLiveEvents(await svc.events.list(12));
-      svc.events.on((e) => setLiveEvents((prev) => [e, ...prev].slice(0, 12)));
+    setKernel(null);
+    setServices(null);
+    setLiveEvents([]);
 
-      // Session restore / first-run detection.
+    try {
+      const response = await fetch("/api/app/bootstrap", {
+        method: "GET",
+        credentials: "same-origin",
+        redirect: "error",
+        headers: { Accept: "application/json" },
+      });
+
+      const payload = await response.json();
+
+      if (!response.ok || !payload?.data?.boot) {
+        throw new Error(payload?.error?.message || `Backend boot failed (HTTP ${response.status}).`);
+      }
+
+      setBootSteps(
+        (payload.data.boot.steps ?? []).map((step: {
+          id: string;
+          label: string;
+          status: "pending" | "running" | "ok" | "fail";
+        }) => ({ ...step, detail: null }))
+      );
+
+      try { setConfig(await browserApiRequest<PublicConfigDto>("/api/config/public", {}, "")); } catch { /* non-fatal */ }
+      const authStatus = await browserAuthApi.status();
       const stored = localStorage.getItem(TOKEN_KEY);
+
       if (stored) {
         try {
-          const { user: u } = await authApi.validate(stored);
-          setUser(u);
-        } catch {
-          localStorage.removeItem(TOKEN_KEY);
+          const result = await browserAuthApi.session(stored);
+          setUser(result.user);
+        } catch (error) {
+          if (error instanceof BrowserApiError && error.status === 401) {
+            localStorage.removeItem(TOKEN_KEY);
+          } else {
+            throw error;
+          }
         }
       }
-      if (!(await authApi.hasUsers())) setInitializing(true);
-    } catch (e) {
-      setBootError((e as Error).message);
+
+      setInitializing(!authStatus.initialized);
+    } catch (error) {
+      setBootError(error instanceof Error ? error.message : "NEXUS backend initialization failed.");
     } finally {
-      window.clearInterval(iv);
-      mirror();
       setBooting(false);
     }
   }, []);
@@ -120,52 +138,110 @@ export function NexusProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void runBoot();
   }, [runBoot]);
+  // Phase 315: real live events via SSE (Bearer header, fetch stream).
+  useEffect(() => {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) return;
+    const controller = new AbortController();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let closed = false;
+    (async () => {
+      try {
+        const res = await fetch("/api/events/stream", {
+          headers: { Authorization: `Bearer ${token}`, Accept: "text/event-stream" },
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+        if (!res.ok || !res.body) return;
+        reader = res.body.getReader();
+        const dec = new TextDecoder();
+        let buf = "";
+        while (!closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          let idx;
+          while ((idx = buf.indexOf("\n\n")) >= 0) {
+            const chunk = buf.slice(0, idx);
+            buf = buf.slice(idx + 2);
+            const dataLine = chunk.split("\n").find((l) => l.startsWith("data:"));
+            if (dataLine && chunk.includes("event: nexus")) {
+              try {
+                const ev = JSON.parse(dataLine.slice(5).trim());
+                setLiveEvents((prev) => [ev, ...prev].slice(0, 12));
+              } catch { /* ignore malformed */ }
+            }
+          }
+        }
+      } catch { /* stream closed / unavailable */ }
+    })();
+    return () => { closed = true; try { controller.abort(); } catch {} try { void reader?.cancel().catch(() => {}); } catch {} };
+  }, [user]);
 
-  const login = useCallback(
-    async (email: string, password: string) => {
-      if (!auth) throw new Error("kernel not ready");
-      const { user: u, session } = await auth.login(email, password);
-      localStorage.setItem(TOKEN_KEY, session.token);
-      setUser(u);
-      setInitializing(false);
-    },
-    [auth],
-  );
+  const login = useCallback(async (email: string, password: string) => {
+    const { user: u, session } = await browserAuthApi.login(email, password);
+    localStorage.setItem(TOKEN_KEY, session.token);
+    setUser(u);
+    setInitializing(false);
+  }, []);
 
-  const bootstrap = useCallback(
-    async (email: string, name: string, password: string) => {
-      if (!auth) throw new Error("kernel not ready");
-      const { user: u, session } = await auth.bootstrapFirstUser(email, name, password);
-      localStorage.setItem(TOKEN_KEY, session.token);
-      setUser(u);
-      setInitializing(false);
-    },
-    [auth],
-  );
+  const bootstrap = useCallback(async (email: string, name: string, password: string) => {
+    const { user: u, session } = await browserAuthApi.bootstrapFirstUser(email, name, password);
+    localStorage.setItem(TOKEN_KEY, session.token);
+    setUser(u);
+    setInitializing(false);
+  }, []);
 
   const logout = useCallback(async () => {
     const token = localStorage.getItem(TOKEN_KEY);
-    if (token && auth) {
-      await auth.logout(token).catch(() => undefined);
+
+    if (token) {
+      try {
+        await browserAuthApi.logout(token);
+      } catch {
+        // Local logout still completes if the backend session has expired
+        // or the server is unreachable. The server remains authoritative.
+      }
     }
+
     localStorage.removeItem(TOKEN_KEY);
     setUser(null);
-  }, [auth]);
+  }, []);
+
+  const apiRequest = useCallback(async <T,>(
+    path: string,
+    options: RequestInit = {},
+  ): Promise<T> => {
+    const token = localStorage.getItem(TOKEN_KEY);
+
+    if (!token) {
+      throw new BrowserApiError(
+        "Your NEXUS session is unavailable. Please sign in again.",
+        401,
+        "AUTH_REQUIRED",
+        "auth",
+        false,
+      );
+    }
+
+    return browserApiRequest<T>(path, options, token);
+  }, []);
 
   const value = useMemo<NexusState>(
     () => ({
       booting,
       bootSteps,
       bootError,
+      config,
       retryBoot: () => void runBoot(),
       kernel,
       services,
-      auth,
       user,
       initializing,
       login,
       bootstrap,
       logout,
+      apiRequest,
       route,
       navigate: setRoute,
       toasts,
@@ -173,10 +249,8 @@ export function NexusProvider({ children }: { children: ReactNode }) {
       dismissToast,
       liveEvents,
     }),
-    [booting, bootSteps, bootError, runBoot, kernel, services, auth, user, initializing, login, bootstrap, logout, route, toasts, toast, dismissToast, liveEvents],
+    [booting, bootSteps, bootError, config, runBoot, kernel, services, user, initializing, login, bootstrap, logout, apiRequest, route, toasts, toast, dismissToast, liveEvents],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
-
-export { CONFIG };
