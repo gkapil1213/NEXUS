@@ -1495,6 +1495,7 @@ const server = http.createServer(async (req, res) => {
           port: PORT,
           uptime_s: Math.round(process.uptime()),
           trusted_scripts: [...TRUSTED.values()].map((s) => s.name),
+          unresolved_executions: [...ACTIVE_EXECUTIONS.values()].filter((e) => e?.state === "unresolved").length,
         });
       }
       if (req.method === "POST" && url.pathname === "/v1/cancel") {
