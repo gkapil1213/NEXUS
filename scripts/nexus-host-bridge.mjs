@@ -356,6 +356,20 @@ function prunePendingCancellations() {
   }
 }
 
+// Operator-confirmed cleanup: remove unresolved execution records for a workspace
+// after an operator has independently verified the process tree is gone.
+function clearVerifiedUnresolvedExecutions(workspaceToken) {
+  let cleared = 0;
+  for (const [id, execution] of ACTIVE_EXECUTIONS) {
+    if (execution?.state !== "unresolved") continue;
+    if (workspaceToken && execution.workspaceToken !== workspaceToken) continue;
+    ACTIVE_EXECUTIONS.delete(id);
+    EXECUTION_ID_RECORDS.delete(id);
+    cleared++;
+  }
+  return cleared;
+}
+
 function rememberPendingCancellation(id, workspaceToken) {
   prunePendingCancellations();
 
@@ -1470,6 +1484,22 @@ const server = http.createServer(async (req, res) => {
       }
       if (req.method === "POST" && url.pathname === "/v1/cancel") {
         return await handleCancel(req, res);
+      }
+      if (req.method === "POST" && url.pathname === "/v1/admin/clear-unresolved") {
+        const expectedAdminToken = process.env.NEXUS_BRIDGE_ADMIN_TOKEN;
+        if (!expectedAdminToken || req.headers["x-admin-token"] !== expectedAdminToken) {
+          return json(res, 403, { error: "admin token required" });
+        }
+        if (rateLimited()) return json(res, 429, { error: "rate limit exceeded -> slow down" });
+        let body;
+        try { body = JSON.parse(await readBody(req)); } catch { return json(res, 400, { error: "invalid JSON body" }); }
+        if (!body || typeof body !== "object") return json(res, 400, { error: "malformed request" });
+        const token = body.workspace_token;
+        if (token !== undefined && (typeof token !== "string" || !TOKEN_RE.test(token))) {
+          return json(res, 400, { error: "invalid workspace_token" });
+        }
+        const cleared = clearVerifiedUnresolvedExecutions(token);
+        return json(res, 200, { cleared, workspace_token: token ?? null });
       }
       if (req.method === "POST" && url.pathname === "/v1/execution/result") {
         return await handleExecutionResult(req, res);
