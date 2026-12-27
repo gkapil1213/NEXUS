@@ -71,13 +71,25 @@ const TOKEN = crypto.randomBytes(32).toString("hex"); // per-boot, page-injected
 
 const MAX_OUTPUT_BYTES = 1_000_000; // per stream
 const MAX_TIMEOUT_MS = 600_000;
+
+// Stage 2A: bounded process execution and cancellation state.
+const EXECUTION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MAX_ACTIVE_EXECUTIONS = 32;
+const MAX_PENDING_CANCELLATIONS = 128;
+const PENDING_CANCELLATION_TTL_MS = 30_000;
+const MAX_EXECUTION_ID_RECORDS = 512;
+const EXECUTION_ID_TTL_MS = 15 * 60_000;
+const ACTIVE_EXECUTIONS = new Map();
+let shuttingDown = false;
+const PENDING_CANCELLATIONS = new Map();
+const EXECUTION_ID_RECORDS = new Map();
 const DEFAULT_TIMEOUT_MS = 120_000;
 const MAX_ARG_LEN = 512;
 const RATE_LIMIT_PER_MIN = 240;
 
 /* --------------------- host workspace materialization --------------------- */
-/* Dedicated, port-scoped temp namespace owned entirely by this bridge process. */
-const SESSION_TMP_ROOT = path.join(os.tmpdir(), `nexus-host-workspaces-${PORT}`);
+/* Dedicated, process-owned workspace root; never delete a shared parent. */
+const SESSION_TMP_ROOT = path.resolve(process.env.NEXUS_BRIDGE_WORKSPACE_ROOT || path.join(os.tmpdir(), `nexus-host-workspaces-${PORT}-${process.pid}-${crypto.randomBytes(8).toString("hex")}`));
 /* token -> { dir: string|null, pending: boolean, createdAt: number } */
 const WORKSPACE_SESSIONS = new Map();
 const TOKEN_RE           = /^[A-Za-z0-9_-]{4,128}$/;
@@ -206,11 +218,42 @@ function sanitizedEnv() {
 
 
 
-function cap(text) {
-  if (text.length <= MAX_OUTPUT_BYTES) return text;
-  return text.slice(0, MAX_OUTPUT_BYTES) + "\n...[output truncated at 1MB]";
-}
+function createOutputCapture() {
+  let text = "";
+  let bytes = 0;
+  let truncated = false;
+  let finalized = false;
+  const decoder = new TextDecoder("utf-8");
 
+  return {
+    append(chunk) {
+      if (truncated || finalized) return;
+
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      const remaining = MAX_OUTPUT_BYTES - bytes;
+
+      if (buffer.length <= remaining) {
+        text += decoder.decode(buffer, { stream: true });
+        bytes += buffer.length;
+        return;
+      }
+
+      if (remaining > 0) {
+        text += decoder.decode(buffer.subarray(0, remaining), { stream: true });
+        bytes += remaining;
+      }
+
+      truncated = true;
+    },
+    value() {
+      if (!finalized) {
+        text += decoder.decode();
+        finalized = true;
+      }
+      return text + (truncated ? "\n...[output truncated at 1MB]" : "");
+    },
+  };
+}
 /* ---------------------------- argument validation --------------------------- */
 
 function validateArg(a) {
@@ -240,7 +283,252 @@ function spawnTool(tool, exe, argv, opts) {
   return spawn(exe, argv, opts);
 }
 
-function runCommand(tool, argv, timeoutMs, cwd) {
+function pruneExecutionIdRecords() {
+  const now = Date.now();
+
+  for (const [id, record] of EXECUTION_ID_RECORDS) {
+    if (record.expiresAt <= now && !ACTIVE_EXECUTIONS.has(id)) {
+      EXECUTION_ID_RECORDS.delete(id);
+    }
+  }
+}
+
+function reserveExecutionId(id, workspaceToken) {
+  pruneExecutionIdRecords();
+
+  if (typeof id !== "string" || !EXECUTION_ID_RE.test(id)) {
+    return { ok: false, error: "invalid execution_id" };
+  }
+
+  if (typeof workspaceToken !== "string" || !TOKEN_RE.test(workspaceToken)) {
+    return { ok: false, error: "invalid workspace token" };
+  }
+
+  if (EXECUTION_ID_RECORDS.has(id) || ACTIVE_EXECUTIONS.has(id)) {
+    return { ok: false, error: "execution_id has already been used" };
+  }
+
+  prunePendingCancellations();
+  const pending = PENDING_CANCELLATIONS.get(id);
+  if (pending && pending.workspaceToken !== workspaceToken) {
+    return { ok: false, error: "execution_id has a cancellation owned by another workspace" };
+  }
+
+  if (EXECUTION_ID_RECORDS.size >= MAX_EXECUTION_ID_RECORDS) {
+    return { ok: false, error: "execution ID reservation capacity reached" };
+  }
+
+  EXECUTION_ID_RECORDS.set(id, {
+    workspaceToken,
+    state: "reserved",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + EXECUTION_ID_TTL_MS,
+  });
+
+  return { ok: true };
+}
+
+function markExecutionIdStarted(id) {
+  const record = EXECUTION_ID_RECORDS.get(id);
+  if (!record) return false;
+
+  record.state = "started";
+  return true;
+}
+
+function storeExecutionResult(id, workspaceToken, result) {
+  const record = EXECUTION_ID_RECORDS.get(id);
+  if (!record || record.workspaceToken !== workspaceToken) return false;
+
+  record.state = "completed";
+  record.result = result;
+  record.completedAt = Date.now();
+  record.expiresAt = Date.now() + EXECUTION_ID_TTL_MS;
+  return true;
+}
+function prunePendingCancellations() {
+  const now = Date.now();
+
+  for (const [id, record] of PENDING_CANCELLATIONS) {
+    if (record.expiresAt <= now) {
+      PENDING_CANCELLATIONS.delete(id);
+    }
+  }
+}
+
+function rememberPendingCancellation(id, workspaceToken) {
+  prunePendingCancellations();
+
+  if (typeof id !== "string" || !EXECUTION_ID_RE.test(id)) return false;
+  if (typeof workspaceToken !== "string" || !TOKEN_RE.test(workspaceToken)) return false;
+
+  const existing = PENDING_CANCELLATIONS.get(id);
+  if (existing) {
+    return existing.workspaceToken === workspaceToken;
+  }
+
+  if (PENDING_CANCELLATIONS.size >= MAX_PENDING_CANCELLATIONS) return false;
+
+  PENDING_CANCELLATIONS.set(id, {
+    workspaceToken,
+    expiresAt: Date.now() + PENDING_CANCELLATION_TTL_MS,
+  });
+
+  return true;
+}
+
+function consumePendingCancellation(id, workspaceToken) {
+  prunePendingCancellations();
+
+  const record = PENDING_CANCELLATIONS.get(id);
+  if (!record || record.workspaceToken !== workspaceToken) return false;
+
+  PENDING_CANCELLATIONS.delete(id);
+  return true;
+}
+
+function terminateWindowsProcessTree(pid) {
+  return new Promise((resolve) => {
+    if (!Number.isInteger(pid) || pid <= 0) {
+      resolve({ request_succeeded: false, error: "invalid process ID" });
+      return;
+    }
+
+    let settled = false;
+    let output = "";
+    let timer;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+
+    let killer;
+    try {
+      killer = spawn("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+        shell: false,
+        windowsHide: true,
+        env: sanitizedEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      finish({ request_succeeded: false, error: String(error.message || error) });
+      return;
+    }
+
+    killer.stdout.on("data", (chunk) => { output += chunk.toString(); });
+    killer.stderr.on("data", (chunk) => { output += chunk.toString(); });
+
+    timer = setTimeout(() => {
+      killer.kill();
+      finish({
+        request_succeeded: false,
+        error: "taskkill timed out",
+      });
+    }, 10_000);
+
+    killer.once("error", (error) => {
+      finish({
+        request_succeeded: false,
+        error: "taskkill failed: " + String(error.message || error),
+      });
+    });
+
+    killer.once("close", (code) => {
+      finish(code === 0
+        ? { request_succeeded: true, confirmed: false, error: "taskkill request succeeded; descendant process exit was not independently verified" }
+        : {
+            request_succeeded: false,
+            error: "taskkill exited with code " + code + (output.trim() ? ": " + output.trim().slice(0, 500) : ""),
+          });
+    });
+  });
+}
+
+async function terminatePosixProcessGroup(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { request_succeeded: false, confirmed: false, error: "invalid process group ID" };
+  }
+
+  const groupExists = () => {
+    try {
+      process.kill(-pid, 0);
+      return true;
+    } catch (error) {
+      if (error && error.code === "ESRCH") return false;
+      return null;
+    }
+  };
+
+  const send = (signal) => {
+    try {
+      process.kill(-pid, signal);
+      return { request_succeeded: true, error: null };
+    } catch (error) {
+      if (error && error.code === "ESRCH") {
+        return { request_succeeded: true, already_exited: true, error: null };
+      }
+      return { request_succeeded: false, error: String(error.message || error) };
+    }
+  };
+
+  const first = send("SIGTERM");
+  if (first.already_exited) {
+    return { request_succeeded: true, confirmed: true, error: null };
+  }
+  if (!first.request_succeeded) {
+    return { request_succeeded: false, confirmed: false, error: first.error };
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 750));
+
+  let exists = groupExists();
+  if (exists === false) {
+    return { request_succeeded: true, confirmed: true, error: null };
+  }
+
+  const second = send("SIGKILL");
+  if (!second.request_succeeded && !second.already_exited) {
+    return { request_succeeded: true, confirmed: false, error: second.error };
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  exists = groupExists();
+
+  return exists === false
+    ? { request_succeeded: true, confirmed: true, error: null }
+    : {
+        request_succeeded: true,
+        confirmed: false,
+        error: "process group termination could not be confirmed",
+      };
+}
+
+async function observePosixProcessGroup(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return { absent: false, error: "invalid process group ID" };
+  }
+
+  try {
+    process.kill(-pid, 0);
+    return {
+      absent: false,
+      error: "process group still exists; workspace cleanup remains blocked",
+    };
+  } catch (error) {
+    if (error && error.code === "ESRCH") {
+      return { absent: true, error: null };
+    }
+
+    return {
+      absent: false,
+      error: "process group status is ambiguous: " + String(error.message || error),
+    };
+  }
+}
+function runCommand(executionId, tool, argv, timeoutMs, cwd, workspaceToken) {
   if (
     IS_WIN &&
     !CLI_JS[tool] &&
@@ -252,46 +540,251 @@ function runCommand(tool, argv, timeoutMs, cwd) {
       stderr: "BLOCKED: Windows .cmd/.bat launch targets are not permitted.",
       duration_ms: 0,
       timed_out: false,
+      cancelled: false,
+      termination_confirmed: false,
+      termination_error: "process was not started",
+      execution_id: executionId,
     });
   }
+
+  // Running and unresolved executions both consume bounded capacity.
+  if (ACTIVE_EXECUTIONS.size >= MAX_ACTIVE_EXECUTIONS) {
+    return Promise.resolve({
+      exit_code: 75,
+      stdout: "",
+      stderr: "execution capacity reached",
+      duration_ms: 0,
+      timed_out: false,
+      cancelled: false,
+      termination_confirmed: false,
+      termination_error: "process was not started",
+      execution_id: executionId,
+    });
+  }
+
   return new Promise((resolve) => {
     const t0 = Date.now();
-    let stdout = "";
-    let stderr = "";
+    const stdout = createOutputCapture();
+    const stderr = createOutputCapture();
     let timedOut = false;
-    let done = false;
+    let cancelled = false;
+    let settled = false;
+    let terminationStarted = false;
+    let terminationResult = null;
+    let terminationPromise = null;
+    let childClosed = false;
+    let closeCode = null;
 
-    const child = spawnTool(tool, EXECUTABLES[tool], argv, {
-      shell: false,
-      cwd,
-      env: sanitizedEnv(),
-      windowsHide: true,
-    });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill();
-    }, timeoutMs);
-
-    const finish = (exit_code, extraErr) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      const duration_ms = Date.now() - t0;
-      if (extraErr) stderr = (stderr + "\n" + extraErr).trim();
+    let child;
+    try {
+      child = spawnTool(tool, EXECUTABLES[tool], argv, {
+        shell: false,
+        detached: !IS_WIN,
+        cwd,
+        env: sanitizedEnv(),
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
       resolve({
-        exit_code: timedOut ? 124 : exit_code,
-        stdout: redact(cap(stdout)),
-        stderr: redact(cap(stderr)),
-        duration_ms,
+        exit_code: 127,
+        stdout: "",
+        stderr: redact("spawn error: " + String(error.message || error)),
+        duration_ms: Date.now() - t0,
+        timed_out: false,
+        cancelled: false,
+        termination_confirmed: false,
+        termination_error: "process was not started",
+        execution_id: executionId,
+      });
+      return;
+    }
+
+    const terminate = async (reason) => {
+      if (terminationStarted) return;
+      terminationStarted = true;
+      timedOut = reason === "timeout";
+      cancelled = reason === "cancelled";
+
+      if (IS_WIN) {
+        terminationResult = await terminateWindowsProcessTree(child.pid);
+      } else {
+        terminationResult = await terminatePosixProcessGroup(child.pid);
+      }
+    };
+
+    const finish = (exitCode, extraError, completionResult = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+
+      const verification = terminationStarted ? terminationResult : completionResult;
+      const verificationRequired = terminationStarted || completionResult !== null;
+      const executionRecord = ACTIVE_EXECUTIONS.get(executionId);
+
+      if (verificationRequired && verification?.confirmed !== true) {
+        if (executionRecord) executionRecord.state = "unresolved";
+      } else {
+        ACTIVE_EXECUTIONS.delete(executionId);
+      }
+
+      const out = stdout.value();
+      let err = stderr.value();
+
+      if (extraError) err = (err + "\n" + extraError).trim();
+
+      if (verification?.error) {
+        const label = terminationStarted ? "termination: " : "completion verification: ";
+        err = (err + "\n" + label + verification.error).trim();
+      }
+
+      resolve({
+        exit_code: timedOut ? 124 : cancelled ? 130 : exitCode,
+        stdout: redact(out),
+        stderr: redact(err),
+        duration_ms: Date.now() - t0,
         timed_out: timedOut,
+        cancelled,
+        termination_confirmed: verification?.confirmed === true,
+        termination_error: verification?.error ?? null,
+        execution_id: executionId,
       });
     };
 
-    child.stdout.on("data", (d) => { stdout += d.toString(); });
-    child.stderr.on("data", (d) => { stderr += d.toString(); });
-    child.on("error", (e) => finish(timedOut ? 124 : 127, `spawn error: ${e.message}`));
-    child.on("close", (code) => finish(timedOut ? 124 : (code ?? 1), timedOut ? `timed out after ${timeoutMs}ms` : null));
+    const requestTermination = (reason) => {
+      if (terminationPromise || settled) return;
+
+      if (childClosed) {
+        // Never signal a PID after its direct child has closed.
+        // The identifier may have been reused; preserve an unresolved record.
+        terminationStarted = true;
+        timedOut = reason === "timeout";
+        cancelled = reason === "cancelled";
+        terminationResult = {
+          request_succeeded: false,
+          confirmed: false,
+          error: "termination was requested after direct child close; no further process signal was sent; process-tree state remains unverified",
+        };
+        terminationPromise = Promise.resolve();
+
+        terminationPromise.then(() => {
+          finish(closeCode ?? 1, reason === "timeout"
+            ? "timed out after " + timeoutMs + "ms"
+            : "execution cancelled");
+        });
+        return;
+      }
+
+      terminationPromise = terminate(reason).catch((error) => {
+        terminationResult = {
+          request_succeeded: false,
+          confirmed: false,
+          error: "termination verification failed: " + String(error.message || error),
+        };
+      });
+
+      terminationPromise.then(() => {
+        if (childClosed) {
+          finish(closeCode ?? 1, reason === "timeout"
+            ? "timed out after " + timeoutMs + "ms"
+            : "execution cancelled");
+        }
+      });
+    };
+
+    const timer = setTimeout(() => requestTermination("timeout"), timeoutMs);
+
+    ACTIVE_EXECUTIONS.set(executionId, {
+      pid: child.pid,
+      workspaceToken,
+      state: "running",
+      cancel: () => requestTermination("cancelled"),
+    });
+
+    child.stdout.on("data", (chunk) => stdout.append(chunk));
+    child.stderr.on("data", (chunk) => stderr.append(chunk));
+
+    child.once("error", (error) => {
+      if (terminationStarted) return;
+      finish(127, "spawn error: " + String(error.message || error));
+    });
+
+    child.once("close", async (code) => {
+      childClosed = true;
+      closeCode = code ?? 1;
+
+      try {
+      if (terminationPromise) {
+        await terminationPromise;
+        finish(closeCode, timedOut
+          ? "timed out after " + timeoutMs + "ms"
+          : "execution cancelled");
+        return;
+      }
+
+      let completionResult;
+
+      if (IS_WIN) {
+        completionResult = {
+          confirmed: false,
+          error: "Windows process-tree exit cannot be independently verified; manual operator verification required",
+        };
+      } else {
+        try {
+          const observation = await observePosixProcessGroup(child.pid);
+          completionResult = {
+            confirmed: observation.absent,
+            error: observation.error ?? null,
+          };
+        } catch (error) {
+          completionResult = {
+            confirmed: false,
+            error: "normal-completion verification failed: " + String(error.message || error),
+          };
+        }
+      }
+
+      // A timeout or cancellation that arrived during verification takes
+      // precedence over the normal-completion observation.
+      if (terminationPromise) {
+        await terminationPromise;
+        finish(closeCode, timedOut
+          ? "timed out after " + timeoutMs + "ms"
+          : "execution cancelled");
+        return;
+      }
+
+      finish(closeCode, null, completionResult);
+      } catch {
+        const verificationError = "completion handler failed; process-tree state remains unverified";
+        settled = true;
+        try { clearTimeout(timer); } catch {}
+        const executionRecord = ACTIVE_EXECUTIONS.get(executionId);
+        if (executionRecord) {
+          executionRecord.state = "unresolved";
+        } else {
+          ACTIVE_EXECUTIONS.set(executionId, {
+            pid: child.pid,
+            workspaceToken,
+            state: "unresolved",
+            cancel: () => {},
+          });
+        }
+        terminationResult = { confirmed: false, error: verificationError };
+        resolve({
+          exit_code: timedOut ? 124 : cancelled ? 130 : (closeCode ?? 1),
+          stdout: "",
+          stderr: "execution completion handler failed; process-tree state remains unverified",
+          duration_ms: Date.now() - t0,
+          timed_out: timedOut,
+          cancelled,
+          termination_confirmed: false,
+          termination_error: verificationError,
+          execution_id: executionId,
+        });
+      }
+    });
   });
 }
 
@@ -410,9 +903,12 @@ function readJsonBody(req, maxBytes) {
 }
 
 async function handleWorkspaceMaterialize(req, res) {
+  if (shuttingDown) return json(res, 503, { error: "bridge is shutting down" });
+
   let body;
   try { body = await readJsonBody(req, WS_BODY_MAX_BYTES); }
   catch (e) { return json(res, 400, { error: e.message }); }
+  if (shuttingDown) return json(res, 503, { error: "bridge is shutting down" });
   if (!body || typeof body !== "object") return json(res, 400, { error: "malformed request" });
 
   const { token, files } = body;
@@ -461,7 +957,13 @@ async function handleWorkspaceMaterialize(req, res) {
     return fail(500, "failed to create workspace session");
   }
 
-  const realRoot = await fsp.realpath(dir);
+  let realRoot;
+  try {
+    realRoot = await fsp.realpath(dir);
+  } catch {
+    await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    return fail(500, "failed to resolve workspace session directory");
+  }
 
   try {
     for (const { rel, content } of normalized) {
@@ -491,9 +993,12 @@ async function handleWorkspaceMaterialize(req, res) {
 }
 
 async function handleWorkspaceCleanup(req, res) {
+  if (shuttingDown) return json(res, 503, { cleaned: false, error: "bridge is shutting down" });
+
   let body;
   try { body = await readJsonBody(req, 64 * 1024); }
   catch (e) { return json(res, 400, { error: e.message }); }
+  if (shuttingDown) return json(res, 503, { cleaned: false, error: "bridge is shutting down" });
   if (!body || typeof body !== "object") return json(res, 400, { error: "malformed request" });
 
   const { token } = body;
@@ -509,6 +1014,20 @@ async function handleWorkspaceCleanup(req, res) {
   }
   if (session.state !== "ready" || !session.dir) {
     return json(res, 500, { cleaned: false, error: "session is in an unexpected state" });
+  }
+
+  // Refuse cleanup while this workspace owns a running or unresolved execution.
+  // The check and state transition are synchronous, so another request cannot
+  // start an execution between them on this event loop.
+  const ownedExecutions = [...ACTIVE_EXECUTIONS.values()].filter(
+    (execution) => execution.workspaceToken === token
+  );
+  if (ownedExecutions.length > 0) {
+    return json(res, 409, {
+      cleaned: false,
+      error: "workspace has active or unresolved executions",
+      active_executions: ownedExecutions.length,
+    });
   }
 
   // Reserve the session before touching disk so a second cleanup call cannot
@@ -566,22 +1085,78 @@ function shimHtml() {
     "    exec: function (command, args, opts) {",
     "      var tool = EXE_TO_TOOL[command];",
     '      if (!tool) return Promise.reject(new Error("tool not allowlisted: " + command));',
+    '      if (!window.crypto || typeof window.crypto.randomUUID !== "function") return Promise.reject(new Error("secure execution ID generation is unavailable"));',
+    "      var executionId = window.crypto.randomUUID();",
+    "      var workspaceToken = (opts && opts.workspace_token) || null;",
+    "      var signal = opts && opts.signal;",
+    "      var cancellationSent = false;",
+    "      var sendCancellation = function () {",
+    "        if (cancellationSent) return;",
+    "        cancellationSent = true;",
+    '        fetch("/v1/cancel", {',
+    '          method: "POST",',
+    '          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + TOKEN },',
+    "          body: JSON.stringify({ execution_id: executionId, workspace_token: workspaceToken })",
+    "        }).catch(function () {});",
+    "      };",
+    "      if (signal) {",
+    '        if (signal.aborted) sendCancellation();',
+    '        else signal.addEventListener("abort", sendCancellation, { once: true });',
+    "      }",
+    "      var recoverExecutionResult = function (originalError) {",
+    "        var requestedTimeout = (opts && opts.timeout_ms) || 120000;",
+    "        var recoveryDeadline = Date.now() + Math.min(600000, Math.max(1000, requestedTimeout)) + 5000;",
+    "        var poll = function () {",
+    "          if (Date.now() >= recoveryDeadline) return Promise.reject(originalError);",
+    '          return fetch("/v1/execution/result", {',
+    '            method: "POST",',
+    '            headers: { "Content-Type": "application/json", "Authorization": "Bearer " + TOKEN },',
+    "            body: JSON.stringify({ execution_id: executionId, workspace_token: workspaceToken })",
+    "          }).then(function (r) {",
+    "            if (r.status === 202 || r.status === 404) {",
+    "              return new Promise(function (resolve) { setTimeout(resolve, 5000); }).then(poll);",
+    "            }",
+    "            if (!r.ok) return Promise.reject(originalError);",
+    "            return r.json().then(function (j) {",
+    '              if (j && j.state === "completed" && j.result) return j.result;',
+    "              return Promise.reject(originalError);",
+    "            });",
+    "          }, function () {",
+    "            return new Promise(function (resolve) { setTimeout(resolve, 5000); }).then(poll);",
+    "          });",
+    "        };",
+    "        return poll().catch(function () { throw originalError; });",
+    "      };",
     '      return fetch("/v1/exec", {',
     '        method: "POST",',
     '        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + TOKEN },',
     "        body: JSON.stringify({",
+    "          execution_id: executionId,",
     "          tool: tool,",
     "          args: Array.prototype.slice.call(args || []),",
     "          timeout_ms: (opts && opts.timeout_ms) || 120000,",
-    "          workspace_token: (opts && opts.workspace_token) || null,",
+    "          workspace_token: workspaceToken,",
     "          cwd: (opts && opts.cwd) || null",
     "        })",
     "      }).then(function (r) {",
-    '        if (!r.ok) throw new Error("bridge rejected request: HTTP " + r.status);',
+    '        if (!r.ok) return r.json().catch(function () { return {}; }).then(function (j) { throw new Error((j && j.error) || ("bridge rejected request: HTTP " + r.status)); });',
     "        return r.json();",
+    "      }, function (transportError) {",
+    "        return recoverExecutionResult(transportError);",
     "      }).then(function (j) {",
     '        if (j.error) throw new Error(j.error);',
-    '        return { exit_code: j.exit_code, stdout: j.stdout || "", stderr: j.stderr || "" };',
+    "        return {",
+    "          exit_code: j.exit_code,",
+    '          stdout: j.stdout || "",',
+    '          stderr: j.stderr || "",',
+    "          timed_out: j.timed_out,",
+    "          cancelled: j.cancelled,",
+    "          termination_confirmed: j.termination_confirmed,",
+    "          termination_error: j.termination_error,",
+    "          execution_id: j.execution_id || executionId",
+    "        };",
+    "      }).finally(function () {",
+    '        if (signal) signal.removeEventListener("abort", sendCancellation);',
     "      });",
     "    }",
     "  };",
@@ -590,7 +1165,7 @@ function shimHtml() {
   ].join("\n");
 }
 
-async function handleExec(req, res) {
+async function handleCancel(req, res) {
   if (rateLimited()) return json(res, 429, { error: "rate limit exceeded -> slow down" });
 
   let body;
@@ -599,6 +1174,101 @@ async function handleExec(req, res) {
   } catch {
     return json(res, 400, { error: "invalid JSON body" });
   }
+
+  if (!body || typeof body !== "object") {
+    return json(res, 400, { error: "malformed request" });
+  }
+
+  const { execution_id: id, workspace_token: workspaceToken } = body;
+
+  if (typeof id !== "string" || !EXECUTION_ID_RE.test(id)) {
+    return json(res, 400, { error: "invalid execution_id" });
+  }
+
+  if (typeof workspaceToken !== "string" || !TOKEN_RE.test(workspaceToken)) {
+    return json(res, 400, { error: "invalid workspace_token" });
+  }
+
+  const session = WORKSPACE_SESSIONS.get(workspaceToken);
+  if (!session) {
+    return json(res, 404, { accepted: false, error: "unknown workspace session" });
+  }
+
+  if (session.state !== "ready") {
+    return json(res, 409, { accepted: false, error: "workspace session is not ready" });
+  }
+
+  const active = ACTIVE_EXECUTIONS.get(id);
+  if (active) {
+    if (active.workspaceToken !== workspaceToken) {
+      return json(res, 403, { accepted: false, error: "execution belongs to another workspace" });
+    }
+
+    if (active.state === "unresolved") {
+      return json(res, 409, {
+        accepted: false,
+        state: "unresolved",
+        error: "execution termination is not confirmed",
+        execution_id: id,
+      });
+    }
+
+    if (active.state !== "running") {
+      return json(res, 409, { accepted: false, error: "execution is not cancellable" });
+    }
+
+    active.cancel();
+
+    return json(res, 202, {
+      accepted: true,
+      state: "cancellation_requested",
+      cancellation_requested: true,
+      execution_id: id,
+    });
+  }
+
+  const reservation = EXECUTION_ID_RECORDS.get(id);
+  if (reservation) {
+    if (reservation.workspaceToken !== workspaceToken) {
+      return json(res, 403, { accepted: false, error: "execution belongs to another workspace" });
+    }
+
+    if (reservation.state !== "reserved") {
+      return json(res, 409, {
+        accepted: false,
+        state: "not_running",
+        error: "execution has already started or completed",
+        execution_id: id,
+      });
+    }
+  }
+
+  if (!rememberPendingCancellation(id, workspaceToken)) {
+    return json(res, 429, {
+      accepted: false,
+      error: "pending cancellation capacity reached or ownership conflict",
+    });
+  }
+
+  return json(res, 202, {
+    accepted: true,
+    state: "cancellation_pending",
+    cancellation_pending: true,
+    execution_id: id,
+  });
+}
+async function handleExec(req, res) {
+  if (shuttingDown) return json(res, 503, { error: "bridge is shutting down" });
+  if (rateLimited()) return json(res, 429, { error: "rate limit exceeded -> slow down" });
+
+  let body;
+  try {
+    body = JSON.parse(await readBody(req));
+  } catch {
+    return json(res, 400, { error: "invalid JSON body" });
+  }
+
+  if (shuttingDown) return json(res, 503, { error: "bridge is shutting down" });
 
   const tool = body.tool;
   const args = Array.isArray(body.args) ? body.args : null;
@@ -642,13 +1312,14 @@ async function handleExec(req, res) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) timeoutMs = DEFAULT_TIMEOUT_MS;
   timeoutMs = Math.min(timeoutMs, MAX_TIMEOUT_MS);
 
-  // Bind execution to a materialized workspace session. The workspace token
-  // is independent of the global bridge Authorization token: auth proves the
-  // caller is this page, the workspace token scopes execution to one session.
+  // Validate the workspace token before reserving an execution ID.
   const wsToken = body.workspace_token;
   if (typeof wsToken !== "string" || !TOKEN_RE.test(wsToken)) {
     return json(res, 403, { error: "workspace_token is required and must be a valid token" });
   }
+  // Bind execution to a materialized workspace session. The workspace token
+  // is independent of the global bridge Authorization token: auth proves the
+  // caller is this page, the workspace token scopes execution to one session.
   const wsSession = WORKSPACE_SESSIONS.get(wsToken);
   if (!wsSession) return json(res, 403, { error: "unknown workspace session" });
   if (wsSession.state !== "ready" || !wsSession.dir) {
@@ -671,13 +1342,110 @@ async function handleExec(req, res) {
     cwd = realCandidate;
   }
 
+  if (shuttingDown) return json(res, 503, { error: "bridge is shutting down" });
+
+  if (WORKSPACE_SESSIONS.get(wsToken) !== wsSession || wsSession.state !== "ready") {
+    return json(res, 409, { error: "workspace session changed before execution start" });
+  }
+
+  // Reserve only after workspace and cwd validation. No await occurs between
+  // reservation, pending-cancellation consumption, and marking the ID started.
+  const executionId = body.execution_id;
+  const reservation = reserveExecutionId(executionId, wsToken);
+  if (!reservation.ok) {
+    return json(res, 409, { error: reservation.error });
+  }
+  // A cancellation may have arrived while workspace validation was awaiting
+  // filesystem operations. Do not start a process if that request is pending.
+  if (consumePendingCancellation(executionId, wsToken)) {
+    const result = {
+      exit_code: 130,
+      stdout: "",
+      stderr: "execution cancelled before process start",
+      duration_ms: 0,
+      timed_out: false,
+      cancelled: true,
+      termination_confirmed: true,
+      termination_error: null,
+      execution_id: executionId,
+    };
+
+    if (!storeExecutionResult(executionId, wsToken, result)) {
+      return json(res, 500, { error: "could not retain execution result" });
+    }
+
+    return json(res, 200, result);
+  }
+
+  if (!markExecutionIdStarted(executionId)) {
+    return json(res, 409, { error: "execution reservation is no longer valid" });
+  }
+
   const t0 = Date.now();
-  const result = await runCommand(tool, argv, timeoutMs, cwd);
+  const result = await runCommand(executionId, tool, argv, timeoutMs, cwd, wsToken);
   console.log(
     `[nexus-bridge] ${new Date().toISOString()} tool=${tool} op=${operation}${scriptName ? ` script=${scriptName}` : ""} ` +
       `exit=${result.exit_code} ${result.duration_ms}ms${result.timed_out ? " TIMED_OUT" : ""}`,
   );
+
+  if (!storeExecutionResult(executionId, wsToken, result)) {
+    return json(res, 500, { error: "could not retain execution result" });
+  }
+
   return json(res, 200, result);
+}
+
+async function handleExecutionResult(req, res) {
+  if (rateLimited()) return json(res, 429, { error: "rate limit exceeded -> slow down" });
+
+  let body;
+  try {
+    body = JSON.parse(await readBody(req));
+  } catch {
+    return json(res, 400, { error: "invalid JSON body" });
+  }
+
+  if (!body || typeof body !== "object") {
+    return json(res, 400, { error: "malformed request" });
+  }
+
+  const id = body.execution_id;
+  const workspaceToken = body.workspace_token;
+
+  if (typeof id !== "string" || !EXECUTION_ID_RE.test(id)) {
+    return json(res, 400, { error: "invalid execution_id" });
+  }
+
+  if (typeof workspaceToken !== "string" || !TOKEN_RE.test(workspaceToken)) {
+    return json(res, 400, { error: "invalid workspace_token" });
+  }
+
+  pruneExecutionIdRecords();
+  const record = EXECUTION_ID_RECORDS.get(id);
+
+  if (!record) {
+    return json(res, 404, { state: "unknown_or_expired", error: "execution result not found" });
+  }
+
+  if (record.workspaceToken !== workspaceToken) {
+    return json(res, 403, { error: "execution belongs to another workspace" });
+  }
+
+  if (record.state !== "completed" || !record.result) {
+    return json(res, 202, {
+      state: record.state,
+      execution_id: id,
+    });
+  }
+
+  const active = ACTIVE_EXECUTIONS.get(id);
+
+  return json(res, 200, {
+    state: "completed",
+    execution_id: id,
+    active_state: active ? active.state : null,
+    result: record.result,
+  });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -699,6 +1467,12 @@ const server = http.createServer(async (req, res) => {
           uptime_s: Math.round(process.uptime()),
           trusted_scripts: [...TRUSTED.values()].map((s) => s.name),
         });
+      }
+      if (req.method === "POST" && url.pathname === "/v1/cancel") {
+        return await handleCancel(req, res);
+      }
+      if (req.method === "POST" && url.pathname === "/v1/execution/result") {
+        return await handleExecutionResult(req, res);
       }
       if (req.method === "POST" && url.pathname === "/v1/exec") {
         return await handleExec(req, res);
@@ -741,10 +1515,10 @@ if (!fs.existsSync(path.join(DIST, "index.html"))) {
 
 process.title = "nexus-host-bridge";
 
-/* Initialize the workspace temp root; drop stale sessions from prior boots. */
+/* Create only this process-owned root. Existing paths are never recursively deleted. */
 try {
-  fs.rmSync(SESSION_TMP_ROOT, { recursive: true, force: true });
-  fs.mkdirSync(SESSION_TMP_ROOT, { recursive: true });
+  fs.mkdirSync(SESSION_TMP_ROOT, { recursive: false });
+
 } catch (e) {
   console.error("[nexus-bridge] FATAL: cannot initialize workspace temp root: " + e.message);
   process.exit(1);
@@ -780,13 +1554,99 @@ server.listen(PORT, HOST, () => {
 
 /* --------------------------- graceful shutdown --------------------------- */
 async function gracefulShutdown(signal) {
-  console.log("[nexus-bridge] " + signal + " - cleaning " + WORKSPACE_SESSIONS.size + " workspace session(s)");
-  for (const s of WORKSPACE_SESSIONS.values()) {
-    if (s && s.dir) { try { await fsp.rm(s.dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+  if (shuttingDown) {
+    console.log("[nexus-bridge] shutdown already in progress; ignoring " + signal);
+    return;
   }
-  WORKSPACE_SESSIONS.clear();
-  server.close(() => process.exit(0));
-  setTimeout(() => process.exit(0), 3000).unref();
+
+  shuttingDown = true;
+  console.log("[nexus-bridge] " + signal + " - beginning coordinated shutdown");
+
+  const serverClosed = new Promise((resolve) => {
+    try {
+      server.close(() => resolve());
+      if (typeof server.closeIdleConnections === "function") {
+        server.closeIdleConnections();
+      }
+    } catch (error) {
+      console.error("[nexus-bridge] HTTP close error:", error?.message || error);
+      resolve();
+    }
+  });
+
+  // Request cancellation, but never interpret the request itself as proof
+  // that the process or its descendants have terminated.
+  for (const [id, execution] of ACTIVE_EXECUTIONS) {
+    if (execution && execution.state === "running" && typeof execution.cancel === "function") {
+      console.log("[nexus-bridge] requesting cancellation of execution " + id);
+      try {
+        execution.cancel();
+      } catch (error) {
+        console.error("[nexus-bridge] cancellation request failed for " + id + ":", error?.message || error);
+      }
+    }
+  }
+
+  // Wait for execution handlers and materialization handlers to settle.
+  // Unresolved executions are deliberately retained rather than treated
+  // as successfully terminated.
+  while (
+    [...ACTIVE_EXECUTIONS.values()].some((execution) => execution?.state === "running") ||
+    [...WORKSPACE_SESSIONS.values()].some(
+      (session) => session?.state === "materializing" || session?.state === "cleaning"
+    )
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+
+  // Remove only sessions that have no active or unresolved execution owner.
+  for (const [token, session] of WORKSPACE_SESSIONS) {
+    const owned = [...ACTIVE_EXECUTIONS.entries()].filter(
+      ([, execution]) => execution?.workspaceToken === token
+    );
+
+    if (owned.length > 0) {
+      const ids = owned.map(([id]) => id);
+      console.error(
+        "[nexus-bridge] PRESERVING workspace " + (session?.dir || "<unknown>") +
+        " because execution termination remains unresolved: " + ids.join(", ")
+      );
+      continue;
+    }
+
+    if (session?.dir) {
+      try {
+        await fsp.rm(session.dir, { recursive: true, force: true });
+        console.log("[nexus-bridge] removed workspace " + session.dir);
+      } catch (error) {
+        console.error(
+          "[nexus-bridge] workspace cleanup failed; preserving path " +
+          session.dir + ": " + (error?.message || error)
+        );
+      }
+    }
+
+    WORKSPACE_SESSIONS.delete(token);
+  }
+
+  await serverClosed;
+
+  const unresolved = [...ACTIVE_EXECUTIONS.entries()]
+    .filter(([, execution]) => execution?.state === "unresolved")
+    .map(([id]) => id);
+
+  if (unresolved.length > 0) {
+    console.error(
+      "[nexus-bridge] shutdown completed with unresolved executions: " +
+      unresolved.join(", ")
+    );
+  } else {
+    console.log("[nexus-bridge] shutdown completed without unresolved executions");
+  }
+
+  // Do not force process.exit(): allow Node to finish naturally after
+  // outstanding handles and child processes have actually settled.
 }
+
 process.on("SIGINT",  () => void gracefulShutdown("SIGINT"));
 process.on("SIGTERM", () => void gracefulShutdown("SIGTERM"));
