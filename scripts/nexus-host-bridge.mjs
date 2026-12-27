@@ -359,15 +359,30 @@ function prunePendingCancellations() {
 // Operator-confirmed cleanup: remove unresolved execution records for a workspace
 // after an operator has independently verified the process tree is gone.
 function clearVerifiedUnresolvedExecutions(workspaceToken) {
-  let cleared = 0;
+  if (typeof workspaceToken !== "string" || !TOKEN_RE.test(workspaceToken)) {
+    return { ok: false, error: "invalid workspace_token" };
+  }
+  const clearedIds = [];
   for (const [id, execution] of ACTIVE_EXECUTIONS) {
     if (execution?.state !== "unresolved") continue;
-    if (workspaceToken && execution.workspaceToken !== workspaceToken) continue;
+    if (execution.workspaceToken !== workspaceToken) continue;
     ACTIVE_EXECUTIONS.delete(id);
-    EXECUTION_ID_RECORDS.delete(id);
-    cleared++;
+    clearedIds.push(id);
+    // Preserve a completed result record; it has its own TTL. Drop only a
+    // reservation that never produced a result (never started, or started but
+    // never completed), because the operator has declared the tree is gone.
+    const reservation = EXECUTION_ID_RECORDS.get(id);
+    if (reservation && reservation.state === "reserved") {
+      EXECUTION_ID_RECORDS.delete(id);
+    }
   }
-  return cleared;
+  if (clearedIds.length > 0) {
+    console.warn(
+      "[nexus-bridge] operator cleared unresolved executions for workspace " + workspaceToken +
+      " (ids: " + clearedIds.join(", ") + "); workspace ownership released"
+    );
+  }
+  return { ok: true, cleared: clearedIds.length, ids: clearedIds };
 }
 
 function rememberPendingCancellation(id, workspaceToken) {
@@ -1494,12 +1509,26 @@ const server = http.createServer(async (req, res) => {
         let body;
         try { body = JSON.parse(await readBody(req)); } catch { return json(res, 400, { error: "invalid JSON body" }); }
         if (!body || typeof body !== "object") return json(res, 400, { error: "malformed request" });
-        const token = body.workspace_token;
-        if (token !== undefined && (typeof token !== "string" || !TOKEN_RE.test(token))) {
-          return json(res, 400, { error: "invalid workspace_token" });
+        if (body.confirm_verified !== true) {
+          return json(res, 400, {
+            error: "confirm_verified must be true; only call after manually verifying the process tree has exited",
+          });
         }
-        const cleared = clearVerifiedUnresolvedExecutions(token);
-        return json(res, 200, { cleared, workspace_token: token ?? null });
+        const token = body.workspace_token;
+        if (typeof token !== "string" || !TOKEN_RE.test(token)) {
+          return json(res, 400, { error: "workspace_token is required" });
+        }
+        const result = clearVerifiedUnresolvedExecutions(token);
+        if (!result.ok) {
+          return json(res, 400, { error: result.error });
+        }
+        const session = WORKSPACE_SESSIONS.get(token);
+        return json(res, 200, {
+          cleared: result.cleared,
+          ids: result.ids,
+          workspace_token: token,
+          workspace_state: session ? session.state : null,
+        });
       }
       if (req.method === "POST" && url.pathname === "/v1/execution/result") {
         return await handleExecutionResult(req, res);
