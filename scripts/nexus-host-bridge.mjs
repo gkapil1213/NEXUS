@@ -368,9 +368,9 @@ function clearVerifiedUnresolvedExecutions(workspaceToken) {
     if (execution.workspaceToken !== workspaceToken) continue;
     ACTIVE_EXECUTIONS.delete(id);
     clearedIds.push(id);
-    // Preserve a completed result record; it has its own TTL. Drop only a
-    // reservation that never produced a result (never started, or started but
-    // never completed), because the operator has declared the tree is gone.
+    // Preserve a completed result record (it has its own TTL) and any record that
+    // already started (so a client that received this execution_id cannot reuse it
+    // under a new execution). Drop only a reservation that never started.
     const reservation = EXECUTION_ID_RECORDS.get(id);
     if (reservation && reservation.state === "reserved") {
       EXECUTION_ID_RECORDS.delete(id);
